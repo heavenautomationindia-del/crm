@@ -969,7 +969,7 @@ body.chat-open #page>*{animation:none!important;transform:none!important}
 .spd{display:flex;align-items:center;gap:10px;background:rgba(227,170,43,.09);border-radius:10px;padding:8px 10px;min-width:0}
 .spd>div{flex:1;min-width:0;display:flex;flex-direction:column}.spd.none{color:var(--dim,#777);font-size:13px}.spi{font-size:18px}
 @media(max-width:600px){.spg{grid-template-columns:1fr}}
-.chlh .kick{white-space:nowrap}
+.chlh{flex-wrap:wrap;row-gap:8px}.chlh>div:first-child{min-width:0;flex:1 1 150px}.chlh>.row{flex:none;flex-wrap:wrap}.chlh .kick{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .wnsec{border:1px solid var(--line,#e5e2da);border-radius:14px;padding:12px;margin-top:12px}.wnh{font-weight:700;font-size:13px;color:#a87a12;margin-bottom:8px;letter-spacing:.02em}
 .wnres{display:flex;flex-direction:column;gap:6px;margin-top:8px;max-height:260px;overflow:auto}.wnrow{display:flex;flex-direction:column;align-items:flex-start;text-align:left;border:1px solid var(--line,#e5e2da);background:var(--card,#fff);border-radius:10px;padding:8px 10px;cursor:pointer;font:inherit;color:inherit}
 .wnrow:hover{border-color:#e3aa2b;background:rgba(227,170,43,.08)}.wnrow small{color:var(--dim,#777);font-size:12px}
@@ -1476,7 +1476,7 @@ const officePanel=()=>{const o=M.office||{};return `<div class="panel"><div clas
 let OFG=null;function ofGPS(b){b.textContent='Getting location…';getGPS().then(g=>{b.textContent='📍 Use my current location';if(!g)return alert('Could not get location. Turn on GPS.');OFG=g;$('ofU').value=g.lat.toFixed(7)+', '+g.lng.toFixed(7)})}
 async function saveOffice(){const o=M.office||{},u=$('ofU').value.trim(),b={name:$('ofN').value,radius:$('ofR').value,late:$('ofL').value};if(u)b.map_url=u;else{b.lat=o.lat;b.lng=o.lng}
  const r=await api('/api/attendance/office',{m:'POST',b});if(r.error){$('ofE').textContent=r.error;return}toast('Office settings saved ✓');Me()}
-const APPV='Version 49 · 29 Nov 2026';
+const APPV='Version 50 · 29 Nov 2026';
 function shrinkImg(file,size=320){return new Promise((ok,no)=>{const r=new FileReader();r.onerror=no;r.onload=()=>{const im=new Image();im.onerror=()=>no(new Error('bad image'));im.onload=()=>{const s=Math.min(im.width,im.height),c=document.createElement('canvas');c.width=c.height=size;
  c.getContext('2d').drawImage(im,(im.width-s)/2,(im.height-s)/2,s,s,0,0,size,size);ok(c.toDataURL('image/jpeg',.85))};im.src=r.result};r.readAsDataURL(file)})}
 let NEWPH=null;async function pickNewPhoto(inp){const f=inp.files&&inp.files[0];if(!f)return;try{NEWPH=await shrinkImg(f)}catch(e){return toast('Could not read that image')}$('nph').querySelector('.av').outerHTML=`<div class="av ph lg"><img src="${NEWPH}" alt=""></div>`}

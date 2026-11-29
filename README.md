@@ -567,6 +567,10 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 50 — WhatsApp header fix
+
+- With a long branch name (e.g. "Rago Infotech numbers") the WhatsApp header buttons (＋ Chat, 📣 Bulk, ⚙ Setup) were pushed out of view. They now move under the title, and the long name is shortened with "…".
+
 ## Version 49 — Bulk WhatsApp (campaigns)
 
 - **WhatsApp → 📣 Bulk** opens Bulk WhatsApp: totals (campaigns, sent, delivered %, read %, replied %, Meta charges) and a card per campaign with a live progress bar and a Sent → Delivered → Read → Replied funnel.
