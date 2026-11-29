@@ -157,7 +157,8 @@ const canDel = u => isSuper(u) || (u.permissions || []).includes('delete');   //
 const delNeed = (req, res, next) => canDel(req.user) ? next() : res.status(403).json({ error: 'You don’t have permission to delete. Ask the Super Admin.' });
 const isBoss = u => u.role === SUPER || u.role === 'Admin';
 const brQ = req => +req.query.brand || 0;   // branch chosen at the top (X-Branch) or by a screen
-const brUserSQL = (req, alias = 'u') => brQ(req) ? ` AND (${alias}.brand_id=${brQ(req)} OR ${alias}.pay_brand_id=${brQ(req)})` : '';
+const brUserW = (n, a = 'u') => `(${a}.brand_id=${n} OR ${a}.pay_brand_id=${n} OR (${a}.brand_id IS NULL AND ${a}.pay_brand_id IS NULL AND (EXISTS (SELECT 1 FROM services sx WHERE (sx.technician_id=${a}.id OR sx.helper_id=${a}.id) AND sx.brand_id=${n}) OR NOT EXISTS (SELECT 1 FROM services sx WHERE (sx.technician_id=${a}.id OR sx.helper_id=${a}.id) AND sx.brand_id IS NOT NULL))))`;
+const brUserSQL = (req, alias = 'u') => brQ(req) ? ` AND ${brUserW(brQ(req), alias)}` : '';
 const can = (u, k) => (isSuper(u) && !u._superPerms) || (u.permissions || []).includes(k);   // a client company's Super Admin gets only what its plan includes
 const isTech = u => u.role === 'Technician';
 const need = (...ks) => (req, res, next) => ks.some(k => can(req.user, k)) ? next() : res.status(403).json({ error: 'Not allowed' });
@@ -895,9 +896,15 @@ app.get('/api/dashboard', need('dashboard'), wrap(async (req, res) => {
   const paid = await one(`SELECT COALESCE(SUM(y.amount),0) paid FROM payments y JOIN services s ON s.id=y.service_id WHERE y.approval<>'Rejected'${A}`);
   const pm = await one(`SELECT COALESCE(SUM(y.amount),0) paid FROM payments y JOIN services s ON s.id=y.service_id WHERE y.approval<>'Rejected' AND y.paid_on>=date_trunc('month',now())${A}`);
   const byType = (await q(`SELECT service_type name, COUNT(*)::int n FROM services s ${W} GROUP BY 1 ORDER BY n DESC`, p)).rows;
-  const load = (await q(`SELECT u.id, u.name, u.photo_v, COUNT(s.id)::int n, string_agg(DISTINCT b.name, ', ') brands FROM users u LEFT JOIN services s ON s.technician_id=u.id AND s.status IN ('Work Not Started','On-Process','Work Pending') LEFT JOIN brands b ON b.id=s.brand_id WHERE u.role='Technician' AND u.active GROUP BY u.id ORDER BY n DESC, u.name`)).rows;
+  const load = (await q(`SELECT u.id, u.name, u.photo_v, COUNT(s.id)::int n, string_agg(DISTINCT b.name, ', ') brands FROM users u LEFT JOIN services s ON s.technician_id=u.id AND s.status IN ('Work Not Started','On-Process','Work Pending')${!req.user.brand_id && +req.query.brand ? ` AND s.brand_id=${+req.query.brand}` : ''} LEFT JOIN brands b ON b.id=s.brand_id WHERE u.role='Technician' AND u.active GROUP BY u.id ORDER BY n DESC, u.name`)).rows;
   const recent = (await q(`${SELECT} ${W} ORDER BY s.submitted_on DESC LIMIT 5`, p)).rows.map(s => shape(s, req.user));
-  const out = { ...k, byType, load, recent };
+  const tr = (await q(`WITH d AS (SELECT generate_series((now() AT TIME ZONE '${TZ}')::date-13, (now() AT TIME ZONE '${TZ}')::date, '1 day')::date AS dd)
+    SELECT to_char(d.dd,'YYYY-MM-DD') d,
+      (SELECT COUNT(*)::int FROM services s WHERE (s.submitted_on AT TIME ZONE '${TZ}')::date=d.dd${A}) opened,
+      (SELECT COUNT(*)::int FROM services s WHERE (COALESCE(s.resolved_on,s.work_done_on) AT TIME ZONE '${TZ}')::date=d.dd AND s.status IN ('Resolved','Awaiting Payment')${A}) done,
+      (SELECT COALESCE(SUM(y.amount),0)::float FROM payments y JOIN services s ON s.id=y.service_id WHERE y.approval<>'Rejected' AND y.paid_on=d.dd${A}) paid
+    FROM d ORDER BY d.dd`, p)).rows;
+  const out = { ...k, byType, load, recent, trend: can(req.user, 'view_charges') ? tr : tr.map(({ paid, ...x }) => x) };
   if (can(req.user, 'view_charges')) Object.assign(out, { paid: paid.paid, paid_month: pm.paid, outstanding: Math.max(0, k.billed - paid.paid) }); else delete out.billed;
   res.json(out);
 }));
@@ -1339,7 +1346,7 @@ app.get('/api/todos', wrap(async (req, res) => {
   let leads = [];
   if (can(req.user, 'leads')) {
     const lp = [date]; let lw = `l.stage IN ('New Enquiry','Contacted','Site Visit','Quotation','Negotiation') AND l.follow_up ${isToday ? '<=' : '='} $1::date`;
-    lw += ' AND ' + leadScope(req.user, lp);
+    lw += ' AND ' + leadScope(req.user, lp); if (brQ(req)) lw += ` AND l.brand_id=${brQ(req)}`;
     leads = (await q(`${LSEL} WHERE ${lw} ORDER BY l.follow_up, l.priority='Hot' DESC, l.id DESC LIMIT 100`, lp)).rows;
   }
   let jobs = [];
@@ -1355,7 +1362,7 @@ app.get('/api/todos/days', wrap(async (req, res) => {
   (await q(`SELECT to_char(t.due_at AT TIME ZONE '${TZ}','YYYY-MM-DD') d, COUNT(*) FILTER (WHERE NOT t.done)::int n, COUNT(*) FILTER (WHERE t.kind='voice' AND NOT t.done)::int v
     FROM todos t WHERE ${w} AND (t.due_at AT TIME ZONE '${TZ}')::date BETWEEN $1::date AND $2::date GROUP BY 1`, p)).rows.forEach(r => { out[r.d] = { n: r.n, v: r.v, l: 0 }; });
   if (can(req.user, 'leads')) {
-    const lp = [from, to], lw = ' AND ' + leadScope(req.user, lp);
+    const lp = [from, to], lw = ' AND ' + leadScope(req.user, lp) + (brQ(req) ? ` AND l.brand_id=${brQ(req)}` : '');
     (await q(`SELECT to_char(l.follow_up,'YYYY-MM-DD') d, COUNT(*)::int n FROM leads l WHERE l.stage IN ('New Enquiry','Contacted','Site Visit','Quotation','Negotiation') AND l.follow_up BETWEEN $1::date AND $2::date${lw} GROUP BY 1`, lp)).rows
       .forEach(r => { (out[r.d] = out[r.d] || { n: 0, v: 0, l: 0 }).l = r.n; });
   }
@@ -1843,7 +1850,7 @@ async function monthFor(u, m, today, start, off) {
   if (u.join_date === undefined || u.att_rules === undefined) u = { ...u, ...((await q(`SELECT to_char(join_date,'YYYY-MM-DD') join_date, att_rules FROM users WHERE id=$1`, [u.id])).rows[0] || {}) };
   const jd = u.join_date ? String(u.join_date).slice(0, 10) : null;
   const joined = jd || (u.created_at ? new Date(u.created_at).toLocaleDateString('en-CA', { timeZone: TZ }) : start), first = joined > start ? joined : start;
-  const HOL = await officeHolidays(from, to);
+  const HOL = await officeHolidays(from, to, u.brand_id || u.pay_brand_id || ((await q('SELECT COALESCE(brand_id,pay_brand_id) b FROM users WHERE id=$1', [u.id])).rows[0] || {}).b);
   const R = rulesOf(u, off), isOff = await offDaysFor(u.id, R, from, to);
   const out = days.map(d => {
     const r = recs[d], sun = isOff(d), on = reqs.filter(x => x.f <= d && x.t >= d && x.kind !== 'WeekOff');
@@ -2182,10 +2189,11 @@ async function initChat() {
   CREATE INDEX IF NOT EXISTS idx_cmem_user ON chat_members(user_id);
   CREATE TABLE IF NOT EXISTS holidays (id SERIAL PRIMARY KEY, day DATE NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'Festival',
     is_holiday BOOLEAN DEFAULT false, emoji TEXT, greeting TEXT, created_at TIMESTAMPTZ DEFAULT now(), UNIQUE(day, name));`);
+  await q(`ALTER TABLE holidays ADD COLUMN IF NOT EXISTS brand_id INT; ALTER TABLE holidays DROP CONSTRAINT IF EXISTS holidays_day_name_key; CREATE UNIQUE INDEX IF NOT EXISTS holidays_day_name_br ON holidays(day, name, (COALESCE(brand_id,0)));`);
   if (!(await q(`SELECT 1 FROM chats WHERE kind='all'`)).rows.length)
     await q(`INSERT INTO chats(kind,name,created_by) VALUES('all','All Staff',NULL)`);
   if (!(await q(`SELECT 1 FROM settings WHERE k='holidays_seeded'`)).rows.length) {
-    for (const h of HOLIDAY_SEED) await q(`INSERT INTO holidays(day,name,kind,is_holiday,emoji,greeting) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (day,name) DO NOTHING`, h);
+    for (const h of HOLIDAY_SEED) await q(`INSERT INTO holidays(day,name,kind,is_holiday,emoji,greeting) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (day,name,(COALESCE(brand_id,0))) DO NOTHING`, h);
     await q(`INSERT INTO settings(k,v) VALUES('holidays_seeded','1') ON CONFLICT (k) DO NOTHING`);
   }
 }
@@ -2217,6 +2225,14 @@ app.get('/api/chats', need('chat'), wrap(async (req, res) => {
       (SELECT COUNT(*)::int FROM chat_messages x WHERE x.chat_id=c.id AND x.id>m.last_read AND NOT x.deleted AND ($1=ANY(x.mentions) OR -1=ANY(x.mentions)) AND x.user_id IS DISTINCT FROM $1) tagged,
       (SELECT COUNT(*)::int FROM chat_members mm WHERE mm.chat_id=c.id) members
     FROM chats c JOIN chat_members m ON m.chat_id=c.id AND m.user_id=$1 ORDER BY (c.kind='all') DESC, c.last_at DESC`, [uid])).rows;
+  if (brQ(req)) {
+    const N = brQ(req), cids = rows.map(r => r.id);
+    const ok = new Set(cids.length ? (await q(`SELECT c.id FROM chats c WHERE c.id=ANY($1) AND (c.kind='all'
+      OR (c.lead_id IS NOT NULL AND EXISTS (SELECT 1 FROM leads l WHERE l.id=c.lead_id AND (l.brand_id=${N} OR l.brand_id IS NULL)))
+      OR (c.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects p WHERE p.id=c.project_id AND (p.brand_id=${N} OR p.brand_id IS NULL)))
+      OR (c.lead_id IS NULL AND c.project_id IS NULL AND EXISTS (SELECT 1 FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=c.id AND m.user_id<>$2 AND u.role<>$3 AND ${brUserW(N)})))`, [cids, uid, SUPER])).rows.map(r => r.id) : []);
+    for (let i = rows.length - 1; i >= 0; i--) if (!ok.has(rows[i].id)) rows.splice(i, 1);
+  }
   const ids = rows.map(r => r.id), last = {};
   if (ids.length) (await q(`SELECT DISTINCT ON (x.chat_id) ${MSG_COLS} FROM chat_messages x LEFT JOIN users u ON u.id=x.user_id WHERE x.chat_id=ANY($1) ORDER BY x.chat_id, x.id DESC`, [ids])).rows.forEach(m => { last[m.chat_id] = m; });
   const dms = rows.filter(r => r.kind === 'dm').map(r => r.id), other = {};
@@ -2501,29 +2517,29 @@ const HOLIDAY_SEED = [
   ['2027-12-25', 'Christmas', G, true, '🎄', 'Merry Christmas! Wishing you joy and peace.'],
   ['2027-12-31', "New Year's Eve", SP, false, '🥳', 'Thank you for a great 2027!'],
 ];
-const HCOLS = `id, to_char(day,'YYYY-MM-DD') AS day, name, kind, is_holiday, emoji, greeting`;
-const officeHolidays = async (from, to) => { const o = {}; (await q(`SELECT ${HCOLS} FROM holidays WHERE is_holiday AND day BETWEEN $1 AND $2`, [from, to])).rows.forEach(h => { o[h.day] = o[h.day] ? o[h.day] + ' · ' + h.name : h.name; }); return o; };
+const HCOLS = `id, to_char(day,'YYYY-MM-DD') AS day, name, kind, is_holiday, emoji, greeting, brand_id, (SELECT name FROM brands b WHERE b.id=holidays.brand_id) brand`;
+const officeHolidays = async (from, to, br) => { const o = {}; (await q(`SELECT ${HCOLS} FROM holidays WHERE is_holiday AND day BETWEEN $1 AND $2${+br ? ` AND (brand_id IS NULL OR brand_id=${+br})` : ''}`, [from, to])).rows.forEach(h => { o[h.day] = o[h.day] ? o[h.day] + ' · ' + h.name : h.name; }); return o; };
 app.get('/api/holidays', wrap(async (req, res) => {
   const y = /^\d{4}$/.test(req.query.year || '') ? req.query.year : (await todayIST()).slice(0, 4);
-  res.set('Cache-Control', 'no-store').json({ year: y, today: await todayIST(), items: (await q(`SELECT ${HCOLS} FROM holidays WHERE EXTRACT(YEAR FROM day)=$1 ORDER BY day, is_holiday DESC, name`, [y])).rows });
+  res.set('Cache-Control', 'no-store').json({ year: y, today: await todayIST(), items: (await q(`SELECT ${HCOLS} FROM holidays WHERE EXTRACT(YEAR FROM day)=$1${brQ(req) ? ` AND (brand_id IS NULL OR brand_id=${brQ(req)})` : ''} ORDER BY day, is_holiday DESC, name`, [y])).rows });
 }));
 const holBody = b => {
   const day = String(b.day || ''), name = String(b.name || '').trim().slice(0, 80);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return { error: 'Choose a date' };
   if (!name) return { error: 'Write the name' };
   const kind = [G, F, SP].includes(b.kind) ? b.kind : F;
-  return { v: [day, name, kind, !!b.is_holiday, String(b.emoji || '').slice(0, 8) || '🎉', String(b.greeting || '').trim().slice(0, 400) || null] };
+  return { v: [day, name, kind, !!b.is_holiday, String(b.emoji || '').slice(0, 8) || '🎉', String(b.greeting || '').trim().slice(0, 400) || null, +b.brand_id > 0 ? +b.brand_id : null] };
 };
 app.post('/api/holidays', wrap(async (req, res) => {
   if (!isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can change holidays' });
   const h = holBody(req.body || {}); if (h.error) return res.status(400).json(h);
-  const r = await q(`INSERT INTO holidays(day,name,kind,is_holiday,emoji,greeting) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (day,name) DO UPDATE SET kind=$3,is_holiday=$4,emoji=$5,greeting=$6 RETURNING id`, h.v);
+  const r = await q(`INSERT INTO holidays(day,name,kind,is_holiday,emoji,greeting,brand_id) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (day,name,(COALESCE(brand_id,0))) DO UPDATE SET kind=$3,is_holiday=$4,emoji=$5,greeting=$6 RETURNING id`, h.v);
   res.json({ id: r.rows[0].id });
 }));
 app.patch('/api/holidays/:id', wrap(async (req, res) => {
   if (!isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can change holidays' });
   const h = holBody(req.body || {}); if (h.error) return res.status(400).json(h);
-  await q(`UPDATE holidays SET day=$2,name=$3,kind=$4,is_holiday=$5,emoji=$6,greeting=$7 WHERE id=$1`, [req.params.id, ...h.v]); res.json({ ok: true });
+  await q(`UPDATE holidays SET day=$2,name=$3,kind=$4,is_holiday=$5,emoji=$6,greeting=$7,brand_id=$8 WHERE id=$1`, [req.params.id, ...h.v]); res.json({ ok: true });
 }));
 app.delete('/api/holidays/:id', superOnly, wrap(async (req, res) => { await q('DELETE FROM holidays WHERE id=$1', [req.params.id]); res.json({ ok: true }); }));
 
@@ -3380,6 +3396,46 @@ const wcLoad = async (req, res) => {
   ['vendor_charge', 'customer_charge', 'received', 'vendor_paid'].forEach(k => c[k] = Number(c[k] || 0)); return c;
 };
 const wcLog = async (id, by, text, status) => { await q(`UPDATE wc_cases SET history = history || $2::jsonb, updated_at=now() WHERE id=$1`, [id, JSON.stringify([{ at: new Date().toISOString(), by, text, status: status || null }])]); };
+// office opens a warranty / service case straight from the counter: existing customer or a new one (no service ticket needed)
+app.post('/api/wc', wrap(async (req, res) => {
+  if (!wcCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const b = req.body || {}, t = (v, n = 300) => String(v || '').trim().slice(0, n) || null;
+  const item = t(b.item, 200); if (!item) return res.status(400).json({ error: 'Write what the customer gave (item)' });
+  let brand = req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : (+b.brand_id || +req.headers['x-branch'] || 0);
+  if (!brand) brand = (await q(`SELECT id FROM brands ORDER BY (lower(name)='heaven') DESC, id LIMIT 1`)).rows[0].id;
+  let cid = +b.customer_id || 0, newCust = false;
+  if (cid) { if (!(await q('SELECT 1 FROM customers WHERE id=$1', [cid])).rows.length) return res.status(400).json({ error: 'Customer not found' }); }
+  else {
+    const n = b.customer || {}, name = t(n.name, 120), phone = String(n.phone || '').replace(/[^\d+]/g, '').slice(0, 15);
+    if (!name) return res.status(400).json({ error: 'Choose a customer or write the new customer’s name' });
+    if (phone.replace(/\D/g, '').length < 10) return res.status(400).json({ error: 'Give the customer’s 10-digit phone number' });
+    const ex = (await q(`SELECT id FROM customers WHERE right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=right($1,10) ORDER BY id LIMIT 1`, [phone.replace(/\D/g, '')])).rows[0];
+    if (ex) cid = ex.id;
+    else { cid = (await q('INSERT INTO customers(name,phone,company,address,brand_id) VALUES($1,$2,$3,$4,$5) RETURNING id', [name, phone, t(n.company, 120), t(n.address, 400), brand])).rows[0].id; newCust = true; }
+  }
+  // optional: W&S vendor it goes to (existing or new) — the case starts as "With vendor"
+  let vid = +b.vendor_id || 0, vname = null, newVendor = false;
+  if (vid) { const v = (await q('SELECT id, name FROM wc_vendors WHERE id=$1', [vid])).rows[0]; if (!v) return res.status(400).json({ error: 'Vendor not found' }); vname = v.name; }
+  else if (b.vendor && t(b.vendor.name, 120)) {
+    const vn = b.vendor, vp = String(vn.phone || '').replace(/[^\d+]/g, '').slice(0, 15);
+    const ex = vp.replace(/\D/g, '').length >= 10 ? (await q(`SELECT id, name FROM wc_vendors WHERE right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=right($1,10) ORDER BY id LIMIT 1`, [vp.replace(/\D/g, '')])).rows[0] : null;
+    if (ex) { vid = ex.id; vname = ex.name; }
+    else { const r = (await q('INSERT INTO wc_vendors(name,company,phone,handles) VALUES($1,$2,$3,$4) RETURNING id, name', [t(vn.name, 120), t(vn.company, 120), vp || null, t(vn.handles, 300)])).rows[0]; vid = r.id; vname = r.name; newVendor = true; }
+  }
+  const kind = ['Warranty', 'Service'].includes(b.kind) ? b.kind : null, sent = /^\d{4}-\d{2}-\d{2}$/.test(b.sent_on || '') ? b.sent_on : await todayIST();
+  const photos = (Array.isArray(b.photos) ? b.photos : []).map(x => wcMedia(x, /^image\//)).filter(Boolean).slice(0, 8);
+  const c = (await q(`INSERT INTO wc_cases(service_id,customer_id,brand_id,item,model,serial_no,qty,engineer_note,created_by,created_by_id,history) VALUES(NULL,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+    [cid, brand, item, t(b.model, 120), t(b.serial_no, 80), Math.max(1, Math.min(999, parseInt(b.qty) || 1)), t(b.note, 2000), req.user.name, req.user.id,
+      JSON.stringify([{ at: new Date().toISOString(), by: req.user.name, text: 'Material received from customer at the office' + (newCust ? ' (new customer added)' : ''), status: 'New' }])])).rows[0];
+  for (const ph of photos) await q('INSERT INTO wc_media(case_id,kind,mime,data,uploaded_by) VALUES($1,$2,$3,$4,$5)', [c.id, 'photo', ph.mime, ph.buf, req.user.name]);
+  if (kind) await q('UPDATE wc_cases SET kind=$2 WHERE id=$1', [c.id, kind]);
+  if (vid) {
+    await q(`UPDATE wc_cases SET mode='Off site', vendor_id=$2, vendor_status='With vendor', status='With vendor', sent_on=$3, vendor_ref=$4 WHERE id=$1`, [c.id, vid, sent, t(b.vendor_ref, 80)]);
+    await wcLog(c.id, req.user.name, `Given to vendor: ${vname}${newVendor ? ' (new vendor added)' : ''}${b.vendor_ref ? ' · Docket ' + t(b.vendor_ref, 80) : ''}`, 'With vendor');
+  }
+  await notify((await wcPeople(brand)).filter(id => id !== req.user.id), '🛡 Warranty / service material received', `${req.user.name} received ${item} at the office → WS-${c.id}${vname ? ' · sent to ' + vname : ''}`, null, 'wc:' + c.id);
+  res.json({ ok: true, id: c.id, case_no: 'WS-' + c.id, customer_id: cid, new_customer: newCust, existing_customer: !newCust && !+b.customer_id, vendor_id: vid || null, new_vendor: newVendor, status: vid ? 'With vendor' : 'New' });
+}));
 // engineer (or office) records that the customer handed over material for warranty / service
 app.post('/api/services/:id/warranty', wrap(async (req, res) => {
   const s = await mine(req, res); if (!s) return;
@@ -4078,27 +4134,41 @@ app.get('/api/fv/report', need('field', 'field_team'), wrap(async (req, res) => 
 }));
 
 // ---------- Staff report: what each person did in a period (leads, quotations, invoices, calls, services, field visits, attendance) ----------
+async function attRange(u, from, to) {   // attendance over any dates, same rules as the Attendance screen (leave, absent, holidays, week off)
+  const today = await todayIST(), start = await attStart(), off = await office(), S = { present: 0, late: 0, absent: 0, leave: 0, half: 0, days: [] };
+  for (let m = from.slice(0, 7); m <= to.slice(0, 7); m = new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7), 1)).toISOString().slice(0, 7)) {
+    const x = await monthFor(u, m, today, start, off);
+    for (const d of x.days) {
+      if (d.d < from || d.d > to || !d.counts) continue;
+      const pres = ['present', 'perm-m', 'perm-e', 'perm-both'].includes(d.code) && !!(d.in || d.status === 'Present');
+      if (pres) S.present++; if (d.code === 'half') S.half++; if (d.code === 'absent') S.absent++; if (d.code === 'leave') S.leave++; if (d.late) S.late++;
+      S.days.push({ day: d.d, status: d.code === 'leave' ? (d.leave || 'Leave') : d.code === 'holiday' ? 'Holiday' + (d.holiday ? ' · ' + d.holiday : '') : d.code === 'off' ? 'Week off' : d.code === 'absent' ? 'Absent' : d.code === 'half' ? 'Half day' : pres ? (d.late ? 'Late' : 'Present') : d.code === 'today' ? 'Today (not in yet)' : d.code, cin: d.in || null, cout: d.out || null });
+    }
+  }
+  return S;
+}
 app.get('/api/staff-report', wrap(async (req, res) => {
   if (!(isBoss(req.user) || can(req.user, 'dashboard') || can(req.user, 'att_team'))) return res.status(403).json({ error: 'Not allowed' });
   const today = await todayIST(), to = /^\d{4}-\d{2}-\d{2}$/.test(req.query.to) ? req.query.to : today, from = /^\d{4}-\d{2}-\d{2}$/.test(req.query.from) ? req.query.from : to.slice(0, 8) + '01';
   const p = [], bw = (col) => `(${col} AT TIME ZONE '${TZ}')::date BETWEEN $1 AND $2`;
-  let w = 'active'; if (+req.query.brand) { p.push(+req.query.brand); w += ` AND brand_id=$${p.length}`; } else if (req.user.brand_id && !isSuper(req.user)) { p.push(req.user.brand_id); w += ` AND brand_id=$${p.length}`; }
-  const users = (await q(`SELECT id, name, role, brand_id FROM users WHERE ${w} ORDER BY role, lower(name)`, p)).rows;
+  const BR = +req.query.brand || (req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : 0), bq = c => BR ? ` AND ${c}=${BR}` : '';
+  const users = (await q(`SELECT u.id, u.name, u.role, u.brand_id, u.pay_brand_id, u.created_at, to_char(u.join_date,'YYYY-MM-DD') join_date, u.att_rules FROM users u WHERE u.active AND u.role<>$1${BR ? ' AND ' + brUserW(BR) : ''} ORDER BY u.role, lower(u.name)`, [SUPER])).rows;
   const one = async (sql, pp) => { try { return (await q(sql, pp)).rows; } catch (e) { return []; } };
   const by = (rows, k = 'uid') => Object.fromEntries(rows.map(r => [r[k], r]));
-  const leads = by(await one(`SELECT created_by uid, COUNT(*)::int n, COUNT(*) FILTER (WHERE stage='Closed Won')::int won FROM leads WHERE ${bw('created_at')} GROUP BY 1`, [from, to]));
+  const leads = by(await one(`SELECT created_by uid, COUNT(*)::int n, COUNT(*) FILTER (WHERE stage='Closed Won')::int won FROM leads WHERE ${bw('created_at')}${bq('brand_id')} GROUP BY 1`, [from, to]));
   const acts = by(await one(`SELECT u.id uid, COUNT(*)::int n FROM lead_activity a JOIN users u ON u.name=a.by_name WHERE ${bw('a.created_at')} GROUP BY 1`, [from, to]));
   const docs = by(await one(`SELECT created_by uid, COUNT(*) FILTER (WHERE type='quotation')::int quotes, COALESCE(SUM(total) FILTER (WHERE type='quotation'),0)::float quote_amt,
-    COUNT(*) FILTER (WHERE type='invoice')::int invoices, COALESCE(SUM(total) FILTER (WHERE type='invoice'),0)::float invoice_amt FROM bl_docs WHERE status NOT IN ('Draft','Cancelled') AND doc_date BETWEEN $1 AND $2 GROUP BY 1`, [from, to]));
-  const calls = by(await one(`SELECT user_id uid, COUNT(*)::int n, COALESCE(SUM(duration),0)::int secs, COUNT(*) FILTER (WHERE status='accepted')::int leads FROM calls WHERE ${bw('started_at')} GROUP BY 1`, [from, to]));
-  const svc = by(await one(`SELECT technician_id uid, COUNT(*) FILTER (WHERE status IN ('Resolved','Awaiting Payment'))::int done, COUNT(*) FILTER (WHERE status NOT IN ('Resolved','Awaiting Payment','Cancelled'))::int open FROM services WHERE technician_id IS NOT NULL AND (${bw('COALESCE(work_done_on,submitted_on)')} OR status NOT IN ('Resolved','Awaiting Payment','Cancelled')) GROUP BY 1`, [from, to]));
+    COUNT(*) FILTER (WHERE type='invoice')::int invoices, COALESCE(SUM(total) FILTER (WHERE type='invoice'),0)::float invoice_amt FROM bl_docs WHERE status NOT IN ('Draft','Cancelled') AND doc_date BETWEEN $1 AND $2${bq('brand_id')} GROUP BY 1`, [from, to]));
+  const calls = by(await one(`SELECT user_id uid, COUNT(*)::int n, COALESCE(SUM(duration),0)::int secs, COUNT(*) FILTER (WHERE status='accepted')::int leads FROM calls WHERE ${bw('started_at')}${bq('brand_id')} GROUP BY 1`, [from, to]));
+  const svc = by(await one(`SELECT technician_id uid, COUNT(*) FILTER (WHERE status IN ('Resolved','Awaiting Payment'))::int done, COUNT(*) FILTER (WHERE status NOT IN ('Resolved','Awaiting Payment','Cancelled'))::int open FROM services WHERE technician_id IS NOT NULL${bq('brand_id')} AND (${bw('COALESCE(work_done_on,submitted_on)')} OR status NOT IN ('Resolved','Awaiting Payment','Cancelled')) GROUP BY 1`, [from, to]));
   const svcNew = by(await one(`SELECT u.id uid, COUNT(*)::int n FROM service_history h JOIN users u ON u.name=h.done_by WHERE (h.changes ILIKE 'Ticket created%' OR h.changes ILIKE 'Job created%' OR h.changes ILIKE 'Created from%') AND ${bw('h.created_at')} GROUP BY 1`, [from, to]));
-  const att = by(await one(`SELECT user_id uid, COUNT(*) FILTER (WHERE status IN ('Present','Late','Half Day','On Duty'))::int present, COUNT(*) FILTER (WHERE status='Late')::int late, COUNT(*) FILTER (WHERE status ILIKE '%leave%' OR status='Absent')::int absent FROM attendance WHERE day BETWEEN $1 AND $2 GROUP BY 1`, [from, to]));
+  const att = {};
   const col = {};
-  for (const r of await one(`SELECT received_by nm, COALESCE(SUM(amount),0)::float amt, COALESCE(SUM(amount) FILTER (WHERE COALESCE(mode,'Cash') ILIKE 'cash'),0)::float cash FROM payments WHERE paid_on BETWEEN $1 AND $2 AND received_by IS NOT NULL GROUP BY 1`, [from, to])) { const c = col[r.nm] = col[r.nm] || { amt: 0, cash: 0 }; c.amt += r.amt; c.cash += r.cash; }
-  for (const r of await one(`SELECT p.by_name nm, COALESCE(SUM(p.amount),0)::float amt, COALESCE(SUM(p.amount) FILTER (WHERE COALESCE(p.mode,'Cash') ILIKE 'cash'),0)::float cash FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE d.type<>'purchase' AND p.pay_date BETWEEN $1 AND $2 AND p.by_name IS NOT NULL GROUP BY 1`, [from, to])) { const c = col[r.nm] = col[r.nm] || { amt: 0, cash: 0 }; c.amt += r.amt; c.cash += r.cash; }
+  for (const r of await one(`SELECT received_by nm, COALESCE(SUM(amount),0)::float amt, COALESCE(SUM(amount) FILTER (WHERE COALESCE(mode,'Cash') ILIKE 'cash'),0)::float cash FROM payments WHERE paid_on BETWEEN $1 AND $2 AND received_by IS NOT NULL${BR ? ` AND service_id IN (SELECT id FROM services WHERE brand_id=${BR})` : ''} GROUP BY 1`, [from, to])) { const c = col[r.nm] = col[r.nm] || { amt: 0, cash: 0 }; c.amt += r.amt; c.cash += r.cash; }
+  for (const r of await one(`SELECT p.by_name nm, COALESCE(SUM(p.amount),0)::float amt, COALESCE(SUM(p.amount) FILTER (WHERE COALESCE(p.mode,'Cash') ILIKE 'cash'),0)::float cash FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE d.type<>'purchase' AND p.pay_date BETWEEN $1 AND $2 AND p.by_name IS NOT NULL${bq('d.brand_id')} GROUP BY 1`, [from, to])) { const c = col[r.nm] = col[r.nm] || { amt: 0, cash: 0 }; c.amt += r.amt; c.cash += r.cash; }
   const fvv = by(await one(`SELECT user_id uid, COUNT(*)::int visits, COUNT(DISTINCT day)::int days, COALESCE(SUM(fare),0)::float fares FROM fv_visits WHERE day BETWEEN $1 AND $2 GROUP BY 1`, [from, to]));
   const rows = [];
+  for (const u of users) { try { att[u.id] = await attRange(u, from, to); } catch (e) {} }
   for (const u of users) {
     const f = fvv[u.id] || {}; let km = 0, petrol = 0, fares = 0;
     if (f.visits && req.query.km !== '0') { const ds = (await q(`SELECT DISTINCT to_char(day,'YYYY-MM-DD') d FROM fv_visits WHERE user_id=$1 AND day BETWEEN $2 AND $3 ORDER BY 1 LIMIT 62`, [u.id, from, to])).rows;
@@ -4106,7 +4176,7 @@ app.get('/api/staff-report', wrap(async (req, res) => {
     const L = leads[u.id] || {}, D = docs[u.id] || {}, C = calls[u.id] || {}, S = svc[u.id] || {}, A = att[u.id] || {};
     rows.push({ id: u.id, name: u.name, role: u.role, leads: L.n || 0, won: L.won || 0, followups: (acts[u.id] || {}).n || 0, quotes: D.quotes || 0, quote_amt: D.quote_amt || 0, invoices: D.invoices || 0, invoice_amt: D.invoice_amt || 0,
       calls: C.n || 0, call_min: Math.round((C.secs || 0) / 60), services_done: S.done || 0, services_open: S.open || 0, services_new: (svcNew[u.id] || {}).n || 0,
-      visits: f.visits || 0, field_days: f.days || 0, collected: Math.round((col[u.name] || {}).amt || 0), cash: Math.round((col[u.name] || {}).cash || 0), km: Math.round(km * 10) / 10, petrol: Math.round(petrol), fares: Math.round(fares), travel: Math.round(petrol + fares), present: A.present || 0, late: A.late || 0, absent: A.absent || 0 });
+      visits: f.visits || 0, field_days: f.days || 0, collected: Math.round((col[u.name] || {}).amt || 0), cash: Math.round((col[u.name] || {}).cash || 0), km: Math.round(km * 10) / 10, petrol: Math.round(petrol), fares: Math.round(fares), travel: Math.round(petrol + fares), present: A.present || 0, late: A.late || 0, absent: (A.absent || 0) + (A.leave || 0), leave: A.leave || 0, half: A.half || 0 });
   }
   const T = k => rows.reduce((t, r) => t + (Number(r[k]) || 0), 0), sc = r => r.leads + r.followups + r.quotes + r.invoices + r.calls + r.services_done + r.services_new + r.visits + r.present + (r.collected ? 1 : 0);
   rows.sort((a, b) => sc(b) - sc(a));
@@ -4114,7 +4184,7 @@ app.get('/api/staff-report', wrap(async (req, res) => {
 }));
 app.get('/api/staff-report/:id/detail', wrap(async (req, res) => {   // one person: summary + lists (bills, services, money collected, attendance, field days)
   if (!(isBoss(req.user) || can(req.user, 'dashboard') || can(req.user, 'att_team') || +req.params.id === req.user.id)) return res.status(403).json({ error: 'Not allowed' });
-  const u = (await q('SELECT id, name, role, phone, email FROM users WHERE id=$1', [+req.params.id])).rows[0]; if (!u) return res.status(404).json({ error: 'Not found' });
+  const u = (await q(`SELECT id, name, role, phone, email, created_at, to_char(join_date,'YYYY-MM-DD') join_date, att_rules FROM users WHERE id=$1`, [+req.params.id])).rows[0]; if (!u) return res.status(404).json({ error: 'Not found' });
   const today = await todayIST(), to = /^\d{4}-\d{2}-\d{2}$/.test(req.query.to) ? req.query.to : today, from = /^\d{4}-\d{2}-\d{2}$/.test(req.query.from) ? req.query.from : to.slice(0, 8) + '01';
   const one = async (sql, pp) => { try { return (await q(sql, pp)).rows; } catch (e) { return []; } }, bw = c => `(${c} AT TIME ZONE '${TZ}')::date BETWEEN $2 AND $3`;
   const docs = await one(`SELECT type, no, to_char(doc_date,'YYYY-MM-DD') date, COALESCE(party->>'company',party->>'name','') party, total::float, paid::float, status FROM bl_docs WHERE created_by=$1 AND status NOT IN ('Draft','Cancelled') AND type IN ('quotation','invoice','proforma','challan','credit_note') AND doc_date BETWEEN $2 AND $3 ORDER BY doc_date, id`, [u.id, from, to]);
@@ -4122,7 +4192,8 @@ app.get('/api/staff-report/:id/detail', wrap(async (req, res) => {   // one pers
     WHERE (s.technician_id=$1 OR s.helper_id=$1) AND (${bw('COALESCE(s.work_done_on,s.submitted_on)')} OR s.status NOT IN ('Resolved','Awaiting Payment','Cancelled')) ORDER BY 5`, [u.id, from, to]);
   const money = [...await one(`SELECT to_char(p.paid_on,'YYYY-MM-DD') date, p.amount::float, COALESCE(p.mode,'Cash') mode, 'Ticket #' || s.ticket_no || COALESCE(' · ' || c.name,'') what FROM payments p JOIN services s ON s.id=p.service_id LEFT JOIN customers c ON c.id=s.customer_id WHERE p.received_by=$1 AND p.paid_on BETWEEN $2 AND $3`, [u.name, from, to]),
     ...await one(`SELECT to_char(p.pay_date,'YYYY-MM-DD') date, p.amount::float, COALESCE(p.mode,'Cash') mode, d.no || ' · ' || COALESCE(d.party->>'company',d.party->>'name','') what FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE d.type<>'purchase' AND p.by_name=$1 AND p.pay_date BETWEEN $2 AND $3`, [u.name, from, to])].sort((a, b) => a.date < b.date ? -1 : 1);
-  const att = await one(`SELECT to_char(day,'YYYY-MM-DD') day, status, to_char(check_in AT TIME ZONE '${TZ}','HH12:MI AM') cin, to_char(check_out AT TIME ZONE '${TZ}','HH12:MI AM') cout FROM attendance WHERE user_id=$1 AND day BETWEEN $2 AND $3 ORDER BY day`, [u.id, from, to]);
+  let AR = { present: 0, late: 0, absent: 0, leave: 0, days: [] }; try { AR = await attRange(u, from, to); } catch (e) {}
+  const att = AR.days.slice().reverse();
   const calls = (await one(`SELECT COUNT(*)::int n, COALESCE(SUM(duration),0)::int secs FROM calls WHERE user_id=$1 AND ${bw('started_at')}`, [u.id, from, to]))[0] || { n: 0, secs: 0 };
   const leads = (await one(`SELECT COUNT(*)::int n, COUNT(*) FILTER (WHERE stage='Closed Won')::int won FROM leads WHERE created_by=$1 AND ${bw('created_at')}`, [u.id, from, to]))[0] || { n: 0, won: 0 };
   const follow = (await one(`SELECT COUNT(*)::int n FROM lead_activity WHERE by_name=$1 AND ${bw('created_at')}`, [u.name, from, to]))[0] || { n: 0 };
@@ -4131,7 +4202,7 @@ app.get('/api/staff-report/:id/detail', wrap(async (req, res) => {   // one pers
   const summary = { leads: leads.n, won: leads.won, followups: follow.n, quotes: docs.filter(d => d.type === 'quotation').length, quote_amt: S(docs, 'total', d => d.type === 'quotation'), invoices: docs.filter(d => d.type === 'invoice').length, invoice_amt: S(docs, 'total', d => d.type === 'invoice'),
     calls: calls.n, call_min: Math.round(calls.secs / 60), services_done: services.filter(x => ['Resolved', 'Awaiting Payment'].includes(x.status)).length, services_open: services.filter(x => !['Resolved', 'Awaiting Payment', 'Cancelled'].includes(x.status)).length,
     service_amt: S(services, 'amount', x => ['Resolved', 'Awaiting Payment'].includes(x.status)), collected: S(money, 'amount'), cash: S(money, 'amount', m => /cash/i.test(m.mode)), other: S(money, 'amount', m => !/cash/i.test(m.mode)),
-    present: att.filter(a => /present|late|half|duty/i.test(a.status)).length, late: att.filter(a => /late/i.test(a.status)).length, absent: att.filter(a => /leave|absent/i.test(a.status)).length,
+    present: AR.present, late: AR.late, absent: AR.absent + AR.leave, leave: AR.leave,
     visits: S(field, 'visits'), km: Math.round(field.reduce((t, x) => t + x.km, 0) * 10) / 10, petrol: S(field, 'petrol'), fares: S(field, 'fares'), travel: S(field, 'amount') };
   res.json({ user: u, from, to, summary, docs, services, money, att, field });
 }));
@@ -5017,8 +5088,16 @@ app.get('/api/bl/summary', need('billing', 'purchases'), wrap(async (req, res) =
   const low = (await q(`SELECT id, name, stock, low_stock, unit FROM bl_products WHERE active AND kind='product' AND stock<=low_stock ORDER BY stock LIMIT 8`)).rows;
   const p6 = [], bw6 = blBrandW(req.user, req.query, p6);
   const top = (await q(`SELECT d.customer_id id, MAX(d.party->>'name') name, MAX(d.party->>'phone') phone, SUM(d.total-d.paid-d.credited) due, MIN(d.due_date) oldest FROM bl_docs d WHERE d.type='invoice' AND d.status IN ('Unpaid','Partial') AND ${bw6} GROUP BY d.customer_id ORDER BY due DESC LIMIT 6`, p6)).rows;
+  const p7 = [from, to], bw7 = blBrandW(req.user, req.query, p7);
+  const modes = (await q(`SELECT COALESCE(NULLIF(initcap(trim(pm.mode)),''),'Cash') mode, SUM(pm.amount)::float amt FROM bl_payments pm JOIN bl_docs d ON d.id=pm.doc_id WHERE d.type='invoice' AND pm.pay_date BETWEEN $1 AND $2 AND ${bw7} GROUP BY 1 ORDER BY 2 DESC`, p7)).rows;
+  const p8 = [], bw8 = blBrandW(req.user, req.query, p8);
+  const aging = (await q(`SELECT CASE WHEN CURRENT_DATE-doc_date<=30 THEN '0–30 days' WHEN CURRENT_DATE-doc_date<=60 THEN '31–60 days' WHEN CURRENT_DATE-doc_date<=90 THEN '61–90 days' ELSE 'Over 90 days' END b, SUM(total-paid-credited)::float amt
+    FROM bl_docs d WHERE type='invoice' AND status IN ('Unpaid','Partial') AND ${bw8} GROUP BY 1`, p8)).rows;
+  const p9 = [], bw9 = blBrandW(req.user, req.query, p9);
+  const recv = (await q(`SELECT to_char(date_trunc('month',pm.pay_date),'YYYY-MM') m, SUM(pm.amount)::float amt FROM bl_payments pm JOIN bl_docs d ON d.id=pm.doc_id WHERE d.type='invoice' AND pm.pay_date>=date_trunc('month',CURRENT_DATE)-interval '5 months' AND ${bw9} GROUP BY 1`, p9)).rows;
   const n = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === 'string' && !['phone', 'name', 'm', 'oldest'].includes(k) && /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v]));
-  res.json({ from, to, ...n(s), ...n(rc), ...n(due), ...n(ex), trend: trend.map(n), low, top: top.map(n) });
+  const B = ['0–30 days', '31–60 days', '61–90 days', 'Over 90 days'];
+  res.json({ from, to, ...n(s), ...n(rc), ...n(due), ...n(ex), trend: trend.map(n), low, top: top.map(n), modes, aging: B.map(b => ({ b, amt: (aging.find(x => x.b === b) || {}).amt || 0 })), received_trend: recv });
 }));
 app.get('/api/bl/reports/:kind', need('billing', 'purchases'), wrap(async (req, res) => {
   const { from, to } = blRange(req.query), k = req.params.kind, p = [from, to], bw = blBrandW(req.user, req.query, p);

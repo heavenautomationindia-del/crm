@@ -567,6 +567,38 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 48 — Round and line charts (Dashboard, Billing, Deal Flow)
+
+- **Dashboard**: line chart "Tickets · last 14 days" (opened vs finished), round chart "Open tickets now" (New, Assigned, On-process, Work pending, Awaiting payment), line chart "Money collected · last 14 days" (for people who can see charges), and "Issue types" as a round chart.
+- **Billing**: line chart "Last 6 months" (sales, money received, purchases), round charts "Money to collect · by age" (0–30, 31–60, 61–90, over 90 days) and "Received this month · by mode" (Cash, UPI, Bank…).
+- **Deal Flow (sales)**: line chart "New leads · last 8 weeks" (and how many were won), round charts "Open pipeline" by stage and "Lead sources".
+- Hover (computer) or tap (phone) on a line chart shows the day's numbers; tap a legend row on a round chart to see that part in the middle. Round charts show at most 5 parts (smaller ones go into "Other"), and every part's value and % is written in the legend.
+- Colour-blind-safe colours, light and dark mode; all charts follow the branch chosen at the top.
+
+## Version 47 — Vendor in the new Warranty & Service case
+
+- The **＋ New case** form now has **3 · W&S vendor**: "Keep with us for now" or "Give to vendor now".
+- Give to vendor: search existing W&S vendors (name, company, phone; shows how many items each is holding) or tap **＋ New vendor** (name, phone, company, what they handle). A vendor phone that already exists reuses that vendor.
+- Optional docket / ref no. and "given on" date. The case starts as **With vendor** and shows in the vendor's holding count.
+- **Service / Warranty** choice on the product step.
+
+## Version 46 — New Warranty & Service case from the office
+
+- **＋ New case** button on Warranty & Service: when a customer brings a product to the office, open a case without a service ticket.
+- **Customer**: search existing customers (name, phone, area) or tap **＋ New customer** (name + phone; company and address optional). A phone number that already exists uses that customer — no duplicates.
+- **Product**: item, brand/model, serial no., qty, photos (optional) and problem / accessories note.
+- The case gets a WS number, appears under **New** and follows the normal flow (vendor, ready, return). Only staff with Warranty access can open cases.
+- Staff report leave test and attendance-start fix in tests.
+
+## Version 45 — Staff report, follow-ups, holidays and chat by branch
+
+- **Staff report**: choosing a branch at the top now lists all its staff, including **service engineers** who have no branch set but work on that branch's jobs, and engineers paid by that branch. The staff drop-down refreshes when the branch changes. Leads, quotations, invoices, calls, services and money collected count only that branch's work.
+- **Leave / absent** in the staff report now uses the same rules as the Attendance screen: approved leave, days not checked in, holidays and week offs. New "Leave / absent" column; the person's attendance list shows each day (Present, Late, Leave, Absent, Holiday, Week off).
+- **To-do → lead follow-ups** (Super Admin) show only the chosen branch's leads.
+- **Holidays per branch**: each day can be for all branches or one branch ("Applies to"). The list and the attendance calendar use the person's own branch holidays.
+- **Team chat** follows the branch: lead and project chats by their branch, direct and group chats by the people in them. "All Staff" always shows.
+- **Dashboard** engineer workload counts only the chosen branch's jobs.
+
 ## Version 44 — Every screen follows the top branch, nicer Staff phones
 
 - **Call leads → Staff phones**: each person is now a clean card (name, role, branch, SIM choice) with each phone on its own line (model, SIM, last sync, remove). Only staff of the branch chosen at the top are listed.
