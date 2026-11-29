@@ -873,7 +873,7 @@ app.get('/api/customers/pick', wrap(async (req, res) => {
   const p = ['%' + String(req.query.q || '').trim() + '%'], sc = custScope(req.user, p);
   const tp = isTech(req.user) ? `(SELECT COUNT(*) FROM services s3 WHERE s3.customer_id=c.id AND s3.status=ANY('{${OPEN_ST.join(',')}}') AND (s3.technician_id=${+req.user.id} OR s3.helper_id=${+req.user.id}))` : '0';
   res.json((await q(`SELECT c.id, c.name, c.phone, c.address, c.city, ${tp}::int open FROM customers c
-    WHERE (c.name ILIKE $1 OR c.phone ILIKE $1 OR c.address ILIKE $1) AND ${sc} ORDER BY open DESC, c.name LIMIT 40`, p)).rows);
+    WHERE (c.name ILIKE $1 OR c.phone ILIKE $1 OR c.address ILIKE $1) AND ${sc}${brQ(req) ? ` AND c.brand_id=${brQ(req)}` : ''} ORDER BY open DESC, c.name LIMIT 40`, p)).rows);
 }));
 
 app.get('/api/dashboard', need('dashboard'), wrap(async (req, res) => {
@@ -2041,6 +2041,7 @@ const t12s = t => { const [h, m] = String(t || '0:0').split(':').map(Number); re
 const fdIN = d => new Date(d + 'T12:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', weekday: 'short' });
 app.get('/api/leave', wrap(async (req, res) => {
   const all = req.query.all && canAtt(req.user), p = [], w = [];
+  if (all && brQ(req)) w.push(`(u.brand_id=${brQ(req)} OR u.pay_brand_id=${brQ(req)})`);
   if (!all) { p.push(req.user.id); w.push(`r.user_id=$${p.length}`); }
   if (['Pending', 'Approved', 'Rejected', 'Cancelled'].includes(req.query.status)) { p.push(req.query.status); w.push(`r.status=$${p.length}`); }
   if (isMonth(req.query.month)) { p.push(req.query.month + '-01'); w.push(`r.to_date>=$${p.length}::date AND r.from_date<($${p.length}::date + interval '1 month')`); }
@@ -2637,7 +2638,7 @@ app.get('/api/projects', need('projects'), wrap(async (req, res) => {
       (SELECT COUNT(*)::int FROM chat_members mm WHERE mm.chat_id=p.chat_id) team_n,
       (SELECT MAX(created_at) FROM chat_messages x WHERE x.chat_id=p.chat_id) last_at
     FROM projects p LEFT JOIN chat_members m ON m.chat_id=p.chat_id AND m.user_id=$1
-    WHERE ${sup ? 'TRUE' : 'm.user_id IS NOT NULL'} ORDER BY (p.status IN ('Completed','Cancelled')), COALESCE((SELECT MAX(created_at) FROM chat_messages x WHERE x.chat_id=p.chat_id), p.updated_at) DESC`, [u.id])).rows;
+    WHERE ${sup ? 'TRUE' : 'm.user_id IS NOT NULL'}${brQ(req) ? ` AND p.brand_id=${brQ(req)}` : ''} ORDER BY (p.status IN ('Completed','Cancelled')), COALESCE((SELECT MAX(created_at) FROM chat_messages x WHERE x.chat_id=p.chat_id), p.updated_at) DESC`, [u.id])).rows;
   const ids = rows.map(r => r.id), team = {};
   if (ids.length) (await q(`SELECT c.project_id, u.id, u.name, u.photo_v FROM chats c JOIN chat_members m ON m.chat_id=c.id JOIN users u ON u.id=m.user_id WHERE c.project_id=ANY($1) AND u.role<>$2 ORDER BY u.name`, [ids, SUPER])).rows
     .forEach(t => { (team[t.project_id] = team[t.project_id] || []).push({ id: t.id, name: t.name, photo_v: t.photo_v }); });
@@ -2842,6 +2843,7 @@ const waReady = n => !!(n && n.token && n.phone_id);
 // who sees a number: Super Admin all; others only switched-on numbers of their brand (or numbers shared by all brands)
 const waSees = (u, n) => !!n && (isSuper(u) || (n.enabled && (!u.brand_id || !n.brand_id || n.brand_id === u.brand_id)));
 const waMine = async u => (await waCfg()).numbers.filter(n => waSees(u, n));
+const waMineR = async req => (await waMine(req.user)).filter(n => !brQ(req) || !n.brand_id || n.brand_id === brQ(req));
 const waDigits = p => { let d = String(p || '').replace(/\D/g, ''); if (d.length === 10) d = '91' + d; return d; };
 const last10 = p => String(p || '').replace(/\D/g, '').slice(-10);
 const waSlug = name => { const w = String(name || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').trim().split(/\s+/).filter(Boolean); return !w.length ? '' : w[0].length <= 2 && w[1] ? w[0] + w[1] : w[0]; };
@@ -2984,11 +2986,11 @@ const WA_MCOLS = `id, thread_id, dir, wa_id, type, body, mime, fname, lat, lng, 
 const waOpen = t => !!(t.last_in_at && Date.now() - new Date(t.last_in_at) < 24 * 3600 * 1000);
 const waPub = n => ({ line: n.key, label: n.label, brand: n.brand, brand_id: n.brand_id, purpose: n.purpose, number: n.number, ready: waReady(n), enabled: n.enabled });
 app.get('/api/wa/status', waNeed, wrap(async (req, res) => {
-  const c = await waCfg(), mine = await waMine(req.user);
+  const c = await waCfg(), mine = await waMineR(req);
   res.json({ connected: !!c.token || c.numbers.some(n => n.own_token), lines: mine.map(waPub), templates: !!c.waba_id || mine.some(n => n.waba_id) });
 }));
 app.get('/api/wa/threads', waNeed, wrap(async (req, res) => {
-  const keys = (await waMine(req.user)).map(n => n.key);
+  const keys = (await waMineR(req)).map(n => n.key);
   if (!keys.length) return res.set('Cache-Control', 'no-store').json({ unread: {}, items: [] });
   const p = [req.user.id, keys], w = [`t.line = ANY($2::text[])`];
   if (req.query.line && keys.includes(String(req.query.line))) { p.push(String(req.query.line)); w.push(`t.line=$${p.length}`); }
@@ -4061,7 +4063,7 @@ app.get('/api/fv/media/:pid', need('field', 'field_team'), wrap(async (req, res)
 // the whole team for one day (or a date range per person)
 app.get('/api/fv/team', need('field_team'), wrap(async (req, res) => {
   const day = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date) ? req.query.date : (await todayIST());
-  const users = (await q(`SELECT DISTINCT u.id, u.name, u.photo_v FROM users u WHERE u.active AND (EXISTS (SELECT 1 FROM fv_visits v WHERE v.user_id=u.id AND v.day=$1) OR EXISTS (SELECT 1 FROM fv_days d WHERE d.user_id=u.id AND d.day=$1 AND d.started_at IS NOT NULL)) ORDER BY u.name`, [day])).rows;
+  const users = (await q(`SELECT DISTINCT u.id, u.name, u.photo_v FROM users u WHERE u.active${brUserSQL(req)} AND (EXISTS (SELECT 1 FROM fv_visits v WHERE v.user_id=u.id AND v.day=$1) OR EXISTS (SELECT 1 FROM fv_days d WHERE d.user_id=u.id AND d.day=$1 AND d.started_at IS NOT NULL)) ORDER BY u.name`, [day])).rows;
   const out = [];
   for (const u of users) { const d = await fvDay(u.id, day); out.push({ id: u.id, name: u.name, photo_v: u.photo_v, visits: d.visits.length, km: d.km, rate: d.rate, amount: d.amount, src: d.src, on_site_min: d.on_site_min, first_in: d.visits[0] ? d.visits[0].in_at : null, last_out: d.visits.length ? d.visits[d.visits.length - 1].out_at : null, now: d.open ? 'At ' + (d.open.cust_company || d.open.cust_name) : d.started && d.started.ended_at ? 'Day ended' : 'Travelling', new_customers: d.visits.filter(v => v.is_new).length }); }
   res.json({ day, staff: out, total_km: Math.round(out.reduce((t, x) => t + x.km, 0) * 100) / 100, total_visits: out.reduce((t, x) => t + x.visits, 0), total_amount: Math.round(out.reduce((t, x) => t + x.amount, 0) * 100) / 100 });
@@ -5598,7 +5600,7 @@ app.get('/api/calls/staff', wrap(async (req, res) => {
   if (!isSuper(req.user) && req.user.brand_id) { p.push(req.user.brand_id); w += ` AND u.brand_id=$${p.length}`; }
   const rows = (await q(`SELECT u.id, u.name, u.role, COALESCE(u.call_sim,'all') sim, b.name brand,
     (SELECT json_agg(json_build_object('id',d.id,'name',d.name,'sim_label',d.sim_label,'last_seen',d.last_seen) ORDER BY d.id DESC) FROM call_devices d WHERE d.user_id=u.id AND d.active) devices
-    FROM users u LEFT JOIN brands b ON b.id=u.brand_id WHERE ${w} AND u.role<>$1 ORDER BY lower(u.name)`, p)).rows;
+    FROM users u LEFT JOIN brands b ON b.id=u.brand_id WHERE ${w} AND u.role<>$1${brUserSQL(req)} ORDER BY lower(u.name)`, p)).rows;
   res.json(rows);
 }));
 app.post('/api/calls/staff/:id', wrap(async (req, res) => {

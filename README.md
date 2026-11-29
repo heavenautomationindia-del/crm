@@ -567,6 +567,15 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 44 — Every screen follows the top branch, nicer Staff phones
+
+- **Call leads → Staff phones**: each person is now a clean card (name, role, branch, SIM choice) with each phone on its own line (model, SIM, last sync, remove). Only staff of the branch chosen at the top are listed.
+- **Projects** list shows only projects of the chosen branch.
+- **WhatsApp** shows only the numbers (and chats) of the chosen branch; numbers with no branch still show. The header shows the branch name.
+- **Leave requests (team view)**, **Field team board** and the **customer picker** also follow the top branch.
+- Team circles show proper letters (e.g. "AK", not "A9").
+- To-do, notes, alerts, team chat and holidays stay company-wide / personal by design.
+
 ## Version 43 — Staff detail report, top-only branch filter, smarter Rago Help
 
 - **Rago Help** is smarter: many more topics with numbered steps, understands spelling mistakes and short words (bill, quote, salary, bus tiket…), suggests topics for the screen you are on, **👉 Show me** opens the screen and highlights the button, and **📊 Today summary / This month summary / Who is late today** answer with live numbers.
