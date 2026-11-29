@@ -115,6 +115,7 @@ const PERMS = [
   { k: 'chat', l: 'Team chat', g: 'Features' }, { k: 'projects', l: 'Projects', g: 'Features' },
   { k: 'voice_assign', l: 'Send voice messages & tasks to other staff', g: 'Features' },
   { k: 'whatsapp', l: 'WhatsApp — see and reply on the Sales & Service numbers', g: 'Features' },
+  { k: 'wa_bulk', l: 'Bulk WhatsApp — send one message to many leads / customers', g: 'Features' },
   { k: 'field', l: 'Field visits — check in / out at customer sites with GPS, photos & km travelled', g: 'Features' },
   { k: 'field_team', l: 'See everyone’s field visits, routes & kilometres', g: 'Attendance & pay' },
   { k: 'calls', l: 'Call leads — phone calls longer than the set time come in as leads (Rago Calls Android app)', g: 'Features' },
@@ -2889,7 +2890,14 @@ async function initWA() {
   CREATE INDEX IF NOT EXISTS idx_wam_thread ON wa_messages(thread_id, id);
   CREATE TABLE IF NOT EXISTS wa_reads (thread_id INT NOT NULL REFERENCES wa_threads(id) ON DELETE CASCADE, user_id INT NOT NULL, last_read INT DEFAULT 0, PRIMARY KEY(thread_id, user_id));
   CREATE TABLE IF NOT EXISTS wa_numbers (id SERIAL PRIMARY KEY, key TEXT UNIQUE NOT NULL, label TEXT, purpose TEXT DEFAULT 'sales', brand_id INT, phone_id TEXT, number TEXT,
-    waba_id TEXT, token TEXT, enabled BOOLEAN DEFAULT true, auto_lead BOOLEAN DEFAULT true, sort INT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now());`);
+    waba_id TEXT, token TEXT, enabled BOOLEAN DEFAULT true, auto_lead BOOLEAN DEFAULT true, sort INT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now());
+  CREATE TABLE IF NOT EXISTS wa_campaigns (id SERIAL PRIMARY KEY, name TEXT NOT NULL, line TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'template', template TEXT, lang TEXT, category TEXT,
+    params JSONB DEFAULT '[]', body TEXT, image BYTEA, image_mime TEXT, media_id TEXT, audience TEXT, status TEXT NOT NULL DEFAULT 'Sending', total INT DEFAULT 0, brand_id INT,
+    created_by INT, created_by_name TEXT, scheduled_at TIMESTAMPTZ, started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now());
+  CREATE TABLE IF NOT EXISTS wa_campaign_rcpt (id SERIAL PRIMARY KEY, campaign_id INT NOT NULL REFERENCES wa_campaigns(id) ON DELETE CASCADE, phone TEXT NOT NULL, name TEXT, lead_id INT, customer_id INT,
+    status TEXT NOT NULL DEFAULT 'queued', msg_id INT, thread_id INT, error TEXT, sent_at TIMESTAMPTZ, UNIQUE(campaign_id, phone));
+  CREATE INDEX IF NOT EXISTS idx_wacr_q ON wa_campaign_rcpt(campaign_id, status);
+  CREATE TABLE IF NOT EXISTS wa_optout (phone TEXT PRIMARY KEY, at TIMESTAMPTZ DEFAULT now(), how TEXT);`);
   if (!(await q(`SELECT 1 FROM settings WHERE k='wa_perm_v1'`)).rows.length) {   // admin staff & sales get WhatsApp switched on once
     await q(`UPDATE users SET permissions = (SELECT ARRAY(SELECT DISTINCT unnest(permissions || ARRAY['whatsapp']))) WHERE role IN ('Admin','Sales')`);
     await q(`INSERT INTO settings(k,v) VALUES('wa_perm_v1','1') ON CONFLICT (k) DO NOTHING`);
@@ -2970,6 +2978,8 @@ async function waIncoming(v) {
       [t.id, m.id, type, body, media, mime, fname, lat, lng, m.context && m.context.id || null, +m.timestamp || Date.now() / 1000])).rows[0];
     if (!ins) continue;
     await q('UPDATE wa_threads SET last_in_at=now(), last_at=now() WHERE id=$1', [t.id]);
+    if (type === 'text' && /^\s*(stop|unsubscribe|stop all|optout|opt out)\s*[.!]?\s*$/i.test(body || '')) await q(`INSERT INTO wa_optout(phone,how) VALUES($1,'Replied STOP') ON CONFLICT (phone) DO NOTHING`, [waDigits(m.from)]);
+    else if (type === 'text' && /^\s*(start|subscribe)\s*[.!]?\s*$/i.test(body || '')) await q('DELETE FROM wa_optout WHERE phone=$1', [waDigits(m.from)]);
     if (media) waFetchMedia(ins.id, media, n.token).catch(e => console.error('wa media', e.message));
     // a new number on a Sales number becomes a lead of that number's brand
     let isNewLead = false;
@@ -3203,6 +3213,179 @@ app.post('/api/wa/templates', superOnly, wrap(async (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 }));
 // this month: messages sent and an estimate of Meta's bill, per number
+// ---------- Bulk WhatsApp (campaigns): one message to many people, sent slowly in the background ----------
+const bulkCan = u => isBoss(u) || can(u, 'wa_bulk');
+const bulkTok = (str, r) => String(str || '').replace(/\{(name|first|company|phone)\}/gi, (_, k) => { k = k.toLowerCase(); const nm = (r.name || '').trim();
+  return k === 'name' ? (nm || 'Customer') : k === 'first' ? (nm.split(/\s+/)[0] || 'there') : k === 'company' ? (r.company || nm || 'your company') : '+' + r.phone; });
+// who gets it: leads (stages / sources / priority), customers, pasted numbers, or people from an earlier campaign
+async function bulkPeople(req, a) {
+  a = a || {}; const out = [], br = +a.brand || brQ(req) || (req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : 0);
+  if (a.source === 'leads') {
+    const p = [], w = ['l.phone IS NOT NULL'];
+    if (Array.isArray(a.stages) && a.stages.length) { p.push(a.stages.map(String)); w.push(`l.stage = ANY($${p.length}::text[])`); }
+    if (Array.isArray(a.sources) && a.sources.length) { p.push(a.sources.map(String)); w.push(`COALESCE(NULLIF(l.source,''),'Not set') = ANY($${p.length}::text[])`); }
+    if (a.priority) { p.push(String(a.priority)); w.push(`l.priority=$${p.length}`); }
+    if (Array.isArray(a.ids) && a.ids.length) { p.push(a.ids.map(Number)); w.push(`l.id = ANY($${p.length}::int[])`); }
+    if (br) w.push(`l.brand_id=${+br}`);
+    w.push(leadScope(req.user, p));
+    (await q(`SELECT l.id, l.name, l.company, l.phone FROM leads l WHERE ${w.join(' AND ')} ORDER BY l.id DESC LIMIT 5000`, p)).rows.forEach(r => out.push({ phone: r.phone, name: r.name, company: r.company, lead_id: r.id }));
+  } else if (a.source === 'customers') {
+    const p = [], w = ['c.phone IS NOT NULL'];
+    if (Array.isArray(a.ids) && a.ids.length) { p.push(a.ids.map(Number)); w.push(`c.id = ANY($${p.length}::int[])`); }
+    if (a.city) { p.push('%' + String(a.city).trim() + '%'); w.push(`(c.city ILIKE $${p.length} OR c.address ILIKE $${p.length})`); }
+    if (br) w.push(`c.brand_id=${+br}`);
+    w.push(custScope(req.user, p));
+    (await q(`SELECT c.id, c.name, c.company, c.phone FROM customers c WHERE ${w.join(' AND ')} ORDER BY c.id DESC LIMIT 5000`, p)).rows.forEach(r => out.push({ phone: r.phone, name: r.name, company: r.company, customer_id: r.id }));
+  } else if (a.source === 'campaign') {
+    const who = { no_reply: `r.status='sent' AND NOT EXISTS (SELECT 1 FROM wa_messages x WHERE x.thread_id=r.thread_id AND x.dir='in' AND x.created_at>r.sent_at)`, failed: `r.status='failed'`,
+      read_no_reply: `r.status='sent' AND m.status='read' AND NOT EXISTS (SELECT 1 FROM wa_messages x WHERE x.thread_id=r.thread_id AND x.dir='in' AND x.created_at>r.sent_at)`, all: 'true' }[a.who] || 'false';
+    (await q(`SELECT r.phone, r.name, r.lead_id, r.customer_id FROM wa_campaign_rcpt r LEFT JOIN wa_messages m ON m.id=r.msg_id WHERE r.campaign_id=$1 AND ${who}`, [+a.campaign])).rows.forEach(r => out.push(r));
+  } else {
+    String(a.text || '').split(/\r?\n/).slice(0, 5000).forEach(line => {
+      const ph = (line.match(/\+?\d[\d\s-]{8,}\d/) || [])[0]; if (!ph) return;
+      const nm = line.replace(ph, '').replace(/[,;\t|]+/g, ' ').trim().slice(0, 80); out.push({ phone: ph, name: nm || null });
+    });
+  }
+  // clean: Indian 10-digit → 91…, remove duplicates, wrong numbers and people who said STOP
+  const seen = new Set(), opt = new Set((await q('SELECT phone FROM wa_optout')).rows.map(r => r.phone)), list = []; let dup = 0, bad = 0, stop = 0;
+  for (const r of out) { const d = waDigits(r.phone); if (d.length < 11 || d.length > 15) { bad++; continue; } if (seen.has(d)) { dup++; continue; } seen.add(d); if (opt.has(d)) { stop++; continue; } list.push({ ...r, phone: d }); }
+  return { list, dup, bad, stop };
+}
+const bulkCost = (n, cat, mode) => { if (mode !== 'template') return 0; const r = WA_RATES[String(cat || 'marketing').toLowerCase()] ?? WA_RATES.marketing; return Math.round(n * r * (1 + WA_RATES.gst) * 100) / 100; };
+async function bulkBody(req, b) {
+  const c = await waCfg(), n = c.by[String(b.line || '')];
+  if (!n || !waSees(req.user, n)) return { error: 'Choose the WhatsApp number to send from' };
+  if (!n.enabled || !waReady(n)) return { error: `The ${n.label} number is not connected / switched on` };
+  const mode = b.mode === 'text' ? 'text' : 'template', o = { n, mode, params: [], body: null, template: null, lang: null, category: null, image: null };
+  if (mode === 'template') {
+    if (!b.template || !b.template.name) return { error: 'Choose an approved template' };
+    o.template = String(b.template.name).slice(0, 120); o.lang = String(b.template.lang || 'en').slice(0, 12); o.category = String(b.template.category || 'marketing').toLowerCase().slice(0, 20);
+    o.params = (Array.isArray(b.template.params) ? b.template.params : []).map(x => String(x || '').slice(0, 900));
+    if (o.params.some(x => !x.trim())) return { error: 'Fill in every blank in the template (you can use {name})' };
+    o.body = String(b.template.preview || o.template).slice(0, 2000);
+  } else { o.body = String(b.text || '').trim().slice(0, 4096); if (!o.body && !b.image) return { error: 'Type the message' }; }
+  if (b.image) { const m = /^data:(image\/(?:jpeg|png));base64,([A-Za-z0-9+/=]+)$/.exec(String(b.image)); if (!m) return { error: 'Photo must be JPG or PNG' }; const buf = Buffer.from(m[2], 'base64'); if (buf.length > 5e6) return { error: 'Photo is too large (max 5 MB)' }; o.image = { buf, mime: m[1] }; }
+  return o;
+}
+async function bulkSendOne(cp, n, r) {   // → wa_messages id (throws with a clear reason)
+  const t = await waThread(cp.line, r.phone, r.name);
+  let payload, row;
+  if (cp.mode === 'template') {
+    const comps = [];
+    if (cp.media_id) comps.push({ type: 'header', parameters: [{ type: 'image', image: { id: cp.media_id } }] });
+    const ps = (cp.params || []).map(x => bulkTok(x, r));
+    if (ps.length) comps.push({ type: 'body', parameters: ps.map(x => ({ type: 'text', text: x })) });
+    payload = { type: 'template', template: { name: cp.template, language: { code: cp.lang || 'en' }, ...(comps.length ? { components: comps } : {}) } };
+    let pv = cp.body || cp.template; ps.forEach((x, i) => { pv = pv.split('{{' + (i + 1) + '}}').join(x); });
+    row = { type: 'template', body: pv, template: cp.template, category: cp.category };
+  } else {
+    if (!waOpen(t)) throw new Error('No message from them in the last 24 hours — only a template can reach them');
+    const txt = bulkTok(cp.body, r);
+    payload = cp.media_id ? { type: 'image', image: { id: cp.media_id, ...(txt ? { caption: txt.slice(0, 1000) } : {}) } } : { type: 'text', text: { body: txt, preview_url: /https?:\/\//.test(txt) } };
+    row = { type: cp.media_id ? 'image' : 'text', body: txt, template: null, category: 'service' };
+  }
+  const res = await graph(`/${n.phone_id}/messages`, { method: 'POST', token: n.token, json: { messaging_product: 'whatsapp', recipient_type: 'individual', to: r.phone, ...payload } });
+  const wid = res.messages && res.messages[0] && res.messages[0].id;
+  const ins = (await q(`INSERT INTO wa_messages(thread_id,dir,wa_id,type,body,mime,data,status,category,template,sent_by,sent_by_name) VALUES($1,'out',$2,$3,$4,$5,$6,'sent',$7,$8,$9,$10) RETURNING id`,
+    [t.id, wid || null, row.type, row.body, cp.media_id ? cp.image_mime : null, cp.media_id && row.type === 'image' ? cp.image : null, row.category, row.template, cp.created_by, '📣 ' + cp.name])).rows[0];
+  await q('UPDATE wa_threads SET last_at=now() WHERE id=$1', [t.id]);
+  if (t.lead_id) await q(`INSERT INTO lead_activity(lead_id,by_name,text) VALUES($1,$2,$3)`, [t.lead_id, cp.created_by_name || 'Bulk WhatsApp', `📣 Bulk WhatsApp “${cp.name}” sent`]).catch(() => {});
+  return { msg: ins.id, thread: t.id };
+}
+let BULK_RUN = false;
+async function waBulkTick() {   // per company: a few messages each tick (about 3 a second) so Meta does not flag the number
+  const cps = (await q(`SELECT * FROM wa_campaigns WHERE status='Sending' AND (scheduled_at IS NULL OR scheduled_at<=now()) ORDER BY id LIMIT 3`).catch(() => ({ rows: [] }))).rows;
+  if (!cps.length) return;
+  const c = await waCfg();
+  for (const cp of cps) {
+    const n = c.by[cp.line];
+    if (!n || !n.enabled || !waReady(n)) { await q(`UPDATE wa_campaigns SET status='Paused' WHERE id=$1`, [cp.id]); continue; }
+    if (!cp.started_at) await q('UPDATE wa_campaigns SET started_at=now() WHERE id=$1', [cp.id]);
+    if (cp.image && !cp.media_id) { try { cp.media_id = await waUpload(n, cp.image, cp.image_mime, 'photo.' + (cp.image_mime === 'image/png' ? 'png' : 'jpg')); await q('UPDATE wa_campaigns SET media_id=$2 WHERE id=$1', [cp.id, cp.media_id]); } catch (e) { await q(`UPDATE wa_campaigns SET status='Paused' WHERE id=$1`, [cp.id]); continue; } }
+    const batch = (await q(`SELECT * FROM wa_campaign_rcpt WHERE campaign_id=$1 AND status='queued' ORDER BY id LIMIT 12`, [cp.id])).rows;
+    for (const r of batch) {
+      const now = (await q('SELECT status FROM wa_campaigns WHERE id=$1', [cp.id])).rows[0]; if (!now || now.status !== 'Sending') break;
+      if ((await q('SELECT 1 FROM wa_optout WHERE phone=$1', [r.phone])).rows.length) { await q(`UPDATE wa_campaign_rcpt SET status='skipped', error='Said STOP' WHERE id=$1`, [r.id]); continue; }
+      try { const x = await bulkSendOne(cp, n, r); await q(`UPDATE wa_campaign_rcpt SET status='sent', msg_id=$2, thread_id=$3, sent_at=now(), error=NULL WHERE id=$1`, [r.id, x.msg, x.thread]); }
+      catch (e) { await q(`UPDATE wa_campaign_rcpt SET status=$3, error=$2 WHERE id=$1`, [r.id, String(e.message).slice(0, 300), /24 hours/.test(e.message) ? 'skipped' : 'failed']);
+        if (e.meta && (e.meta.code === 190 || e.meta.code === 131048 || e.meta.code === 80007)) { await q(`UPDATE wa_campaigns SET status='Paused' WHERE id=$1`, [cp.id]); break; } }   // token / spam limit / rate limit: stop and let a person look
+      await new Promise(ok => setTimeout(ok, 300));
+    }
+    if (!(await q(`SELECT 1 FROM wa_campaign_rcpt WHERE campaign_id=$1 AND status='queued' LIMIT 1`, [cp.id])).rows.length) {
+      const done = (await q(`UPDATE wa_campaigns SET status='Done', finished_at=now() WHERE id=$1 AND status='Sending' RETURNING created_by, name`, [cp.id])).rows[0];
+      if (done && done.created_by) await q('INSERT INTO notifications(user_id,title,body,link) VALUES($1,$2,$3,$4)', [done.created_by, '📣 Bulk WhatsApp finished', `“${done.name}” has been sent to everyone`, null]).catch(() => {});
+    }
+  }
+}
+const CP_STATS = `(SELECT COUNT(*)::int FROM wa_campaign_rcpt r WHERE r.campaign_id=c.id AND r.status='queued') queued,
+  (SELECT COUNT(*)::int FROM wa_campaign_rcpt r WHERE r.campaign_id=c.id AND r.status='sent') sent,
+  (SELECT COUNT(*)::int FROM wa_campaign_rcpt r WHERE r.campaign_id=c.id AND r.status='failed') failed,
+  (SELECT COUNT(*)::int FROM wa_campaign_rcpt r WHERE r.campaign_id=c.id AND r.status='skipped') skipped,
+  (SELECT COUNT(*)::int FROM wa_campaign_rcpt r JOIN wa_messages m ON m.id=r.msg_id WHERE r.campaign_id=c.id AND m.status IN ('delivered','read')) delivered,
+  (SELECT COUNT(*)::int FROM wa_campaign_rcpt r JOIN wa_messages m ON m.id=r.msg_id WHERE r.campaign_id=c.id AND m.status='read') read,
+  (SELECT COUNT(*)::int FROM wa_campaign_rcpt r WHERE r.campaign_id=c.id AND r.status='sent' AND EXISTS (SELECT 1 FROM wa_messages x WHERE x.thread_id=r.thread_id AND x.dir='in' AND x.created_at>r.sent_at)) replied`;
+const cpPub = c => { const { image, ...x } = c; return { ...x, has_image: !!image, cost: bulkCost(c.sent, c.category, c.mode) }; };
+app.post('/api/wa/bulk/preview', waNeed, wrap(async (req, res) => {
+  if (!bulkCan(req.user)) return res.status(403).json({ error: 'Only the Admin / Super Admin can send bulk WhatsApp' });
+  const b = req.body || {}, P = await bulkPeople(req, b.audience);
+  let open = null; if (b.mode === 'text' && b.line) { const ph = P.list.map(r => r.phone); open = ph.length ? (await q(`SELECT COUNT(*)::int n FROM wa_threads WHERE line=$1 AND wa_phone=ANY($2) AND last_in_at>now()-interval '24 hours'`, [String(b.line), ph])).rows[0].n : 0; }
+  res.json({ count: P.list.length, dup: P.dup, bad: P.bad, stop: P.stop, open, sample: P.list.slice(0, 6).map(r => ({ name: r.name, phone: r.phone })), cost: bulkCost(P.list.length, b.category, b.mode || 'template') });
+}));
+app.post('/api/wa/bulk/test', waNeed, wrap(async (req, res) => {   // send the campaign to one number first (e.g. your own) to see how it looks
+  if (!bulkCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const b = req.body || {}, o = await bulkBody(req, b); if (o.error) return res.status(400).json(o);
+  const ph = waDigits(b.phone || ''); if (ph.length < 11) return res.status(400).json({ error: 'Give a phone number for the test' });
+  try {
+    const media = o.image ? await waUpload(o.n, o.image.buf, o.image.mime, 'photo.jpg') : null;
+    const x = await bulkSendOne({ line: o.n.key, mode: o.mode, template: o.template, lang: o.lang, category: o.category, params: o.params, body: o.body, media_id: media, image: o.image && o.image.buf, image_mime: o.image && o.image.mime, name: 'Test', created_by: req.user.id, created_by_name: req.user.name }, o.n, { phone: ph, name: req.user.name, company: '' });
+    res.json({ ok: true, thread_id: x.thread });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+}));
+app.post('/api/wa/bulk', waNeed, wrap(async (req, res) => {
+  if (!bulkCan(req.user)) return res.status(403).json({ error: 'Only the Admin / Super Admin can send bulk WhatsApp' });
+  const b = req.body || {}, o = await bulkBody(req, b); if (o.error) return res.status(400).json(o);
+  const P = await bulkPeople(req, b.audience); if (!P.list.length) return res.status(400).json({ error: 'Nobody to send to — choose people with a phone number' });
+  if (P.list.length > 5000) return res.status(400).json({ error: 'Max 5000 people in one campaign' });
+  const when = b.schedule && !isNaN(new Date(b.schedule)) && new Date(b.schedule) > new Date() ? new Date(b.schedule) : null;
+  const name = String(b.name || '').trim().slice(0, 80) || (o.template || 'Message') + ' · ' + new Date().toLocaleDateString('en-IN', { timeZone: TZ, day: 'numeric', month: 'short' });
+  const cp = (await q(`INSERT INTO wa_campaigns(name,line,mode,template,lang,category,params,body,image,image_mime,audience,status,total,brand_id,created_by,created_by_name,scheduled_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
+    [name, o.n.key, o.mode, o.template, o.lang, o.category, JSON.stringify(o.params), o.body, o.image ? o.image.buf : null, o.image ? o.image.mime : null, String(b.audience_label || '').slice(0, 200), when ? 'Scheduled' : 'Sending', P.list.length, o.n.brand_id || brQ(req) || null, req.user.id, req.user.name, when])).rows[0];
+  for (let i = 0; i < P.list.length; i += 500) {
+    const ch = P.list.slice(i, i + 500);
+    await q(`INSERT INTO wa_campaign_rcpt(campaign_id,phone,name,lead_id,customer_id) SELECT $1, x.phone, x.name, x.lead_id, x.customer_id FROM json_to_recordset($2::json) AS x(phone text, name text, lead_id int, customer_id int) ON CONFLICT DO NOTHING`, [cp.id, JSON.stringify(ch)]);
+  }
+  if (when) await q(`UPDATE wa_campaigns SET status='Sending' WHERE id=$1`, [cp.id]);   // the sender waits until scheduled_at
+  res.json({ ok: true, id: cp.id, total: P.list.length, scheduled: !!when, skipped: { dup: P.dup, bad: P.bad, stop: P.stop }, cost: bulkCost(P.list.length, o.category, o.mode) });
+}));
+app.get('/api/wa/bulk', waNeed, wrap(async (req, res) => {
+  if (!bulkCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const lines = (await waMineR(req)).map(n => n.key);
+  const rows = (await q(`SELECT c.*, ${CP_STATS} FROM wa_campaigns c WHERE c.line=ANY($1) ORDER BY c.id DESC LIMIT 100`, [lines])).rows.map(cpPub);
+  const c = await waCfg(); rows.forEach(r => { const n = c.by[r.line]; r.line_label = n ? n.label : r.line; });
+  const m0 = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 7), M = rows.filter(r => String(new Date(r.created_at).toISOString()).slice(0, 7) === m0);
+  const S = k => rows.reduce((t, r) => t + (r[k] || 0), 0);
+  res.set('Cache-Control', 'no-store').json({ items: rows, totals: { campaigns: rows.length, month: M.length, sent: S('sent'), delivered: S('delivered'), read: S('read'), replied: S('replied'), failed: S('failed'), cost: Math.round(rows.reduce((t, r) => t + r.cost, 0) * 100) / 100 }, optout: (await q('SELECT COUNT(*)::int n FROM wa_optout')).rows[0].n });
+}));
+const cpLoad = async (req, res) => { const c = (await q(`SELECT c.*, ${CP_STATS} FROM wa_campaigns c WHERE c.id=$1`, [+req.params.id])).rows[0];
+  if (!c) { res.status(404).json({ error: 'Not found' }); return null; } const n = (await waCfg()).by[c.line]; if (!bulkCan(req.user) || !waSees(req.user, n)) { res.status(403).json({ error: 'Not allowed' }); return null; } c.line_label = n ? n.label : c.line; return c; };
+app.get('/api/wa/bulk/:id', waNeed, wrap(async (req, res) => {
+  const c = await cpLoad(req, res); if (!c) return;
+  const rc = (await q(`SELECT r.id, r.phone, r.name, r.status, r.error, r.sent_at, r.thread_id, r.lead_id, m.status msg_status,
+      EXISTS (SELECT 1 FROM wa_messages x WHERE x.thread_id=r.thread_id AND x.dir='in' AND x.created_at>r.sent_at) replied
+    FROM wa_campaign_rcpt r LEFT JOIN wa_messages m ON m.id=r.msg_id WHERE r.campaign_id=$1 ORDER BY r.id LIMIT 5000`, [c.id])).rows;
+  res.set('Cache-Control', 'no-store').json({ ...cpPub(c), recipients: rc });
+}));
+app.get('/api/wa/bulk/:id/image', waNeed, wrap(async (req, res) => { const c = await cpLoad(req, res); if (!c) return; const r = (await q('SELECT image, image_mime FROM wa_campaigns WHERE id=$1', [c.id])).rows[0];
+  if (!r || !r.image) return res.status(404).end(); res.set('Content-Type', r.image_mime || 'image/jpeg').set('Cache-Control', 'private, max-age=86400').send(r.image); }));
+app.post('/api/wa/bulk/:id/:act', waNeed, wrap(async (req, res) => {
+  const c = await cpLoad(req, res); if (!c) return; const a = req.params.act;
+  if (a === 'pause' && ['Sending', 'Scheduled'].includes(c.status)) await q(`UPDATE wa_campaigns SET status='Paused' WHERE id=$1`, [c.id]);
+  else if (a === 'resume' && c.status === 'Paused') await q(`UPDATE wa_campaigns SET status='Sending' WHERE id=$1`, [c.id]);
+  else if (a === 'cancel' && ['Sending', 'Paused', 'Scheduled'].includes(c.status)) { await q(`UPDATE wa_campaign_rcpt SET status='skipped', error='Campaign stopped' WHERE campaign_id=$1 AND status='queued'`, [c.id]); await q(`UPDATE wa_campaigns SET status='Stopped', finished_at=now() WHERE id=$1`, [c.id]); }
+  else if (a === 'retry') { const n = (await q(`UPDATE wa_campaign_rcpt SET status='queued', error=NULL WHERE campaign_id=$1 AND status='failed'`, [c.id])).rowCount; if (n) await q(`UPDATE wa_campaigns SET status='Sending', finished_at=NULL WHERE id=$1`, [c.id]); }
+  else return res.status(400).json({ error: 'This campaign is ' + c.status.toLowerCase() });
+  res.json({ ok: true });
+}));
 app.get('/api/wa/usage', waNeed, wrap(async (req, res) => {
   const m = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : (await todayIST()).slice(0, 7), mine = await waMine(req.user);
   const rows = (await q(`SELECT t.line, COALESCE(m.category,'service') cat, COUNT(*)::int n FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id
@@ -6165,5 +6348,6 @@ app.delete('/api/platform/companies/:id', ownerOnly, wrap(async (req, res) => { 
 initPlatform().then(initPlans).then(() => coById(1)).then(() => runInit({ schema: 'public', id: 1 })).then(backfillLogins)
   .then(() => app.listen(process.env.PORT || 3000, () => console.log('Rago CRM running')))
   .then(async () => { for (const co of await allCos()) if (co.id !== 1 && co.status !== 'deleted' && co.status !== 'deletion_requested') await ensureCo(co); })
-  .then(() => { setInterval(() => forEachCo(remindDue), 30000); forEachCo(remindDue); setInterval(() => forEachCo(holidayDue), 5 * 60000); forEachCo(holidayDue); })
+  .then(() => { setInterval(() => forEachCo(remindDue), 30000); forEachCo(remindDue); setInterval(() => forEachCo(holidayDue), 5 * 60000); forEachCo(holidayDue);
+    setInterval(async () => { if (BULK_RUN) return; BULK_RUN = true; try { await forEachCo(waBulkTick); } finally { BULK_RUN = false; } }, +process.env.BULK_TICK_MS || 4000); })
   .catch(e => { console.error('DB init failed', e.message); process.exit(1); });

@@ -567,6 +567,19 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 49 — Bulk WhatsApp (campaigns)
+
+- **WhatsApp → 📣 Bulk** opens Bulk WhatsApp: totals (campaigns, sent, delivered %, read %, replied %, Meta charges) and a card per campaign with a live progress bar and a Sent → Delivered → Read → Replied funnel.
+- **＋ New campaign** in 3 steps with a live phone preview:
+  1. **Who gets it** — Leads (stage chips, source chips, priority), Customers (all or by area) or Paste numbers / upload CSV ("name, number" per line). Live count; duplicates, wrong numbers and people who said STOP are removed automatically.
+  2. **Message** — approved template (fill the blanks; `{name}`, `{first}`, `{company}` become each person's details; header photo when the template needs one) or a free message with photo (only reaches people who messaged in the last 24 hours — WhatsApp's rule).
+  3. **Send** — campaign name, people, approx. Meta charge, time to send, **send now or schedule**, and **send a test** to your own number first.
+- Sending runs in the background at about 3 messages a second. Each message appears in that person's WhatsApp chat and in the lead's activity; replies come into chats as usual.
+- **STOP opt-out**: anyone who replies STOP is never messaged by a campaign again (START turns it back on).
+- Per campaign: **View people** (round chart + ticks: Sent / Delivered / Read / Replied / Failed, filter, open chat), **Pause / Resume / Stop**, **Retry failed**, and **Follow up non-repliers** (a new campaign to those who didn't reply).
+- Who can use it: Super Admin, Admin, and staff given the new **"Bulk WhatsApp"** feature in Team. Campaigns follow the branch chosen at the top.
+- If Meta reports a token / spam / rate-limit problem, the campaign pauses itself so a person can check.
+
 ## Version 48 — Round and line charts (Dashboard, Billing, Deal Flow)
 
 - **Dashboard**: line chart "Tickets · last 14 days" (opened vs finished), round chart "Open tickets now" (New, Assigned, On-process, Work pending, Awaiting payment), line chart "Money collected · last 14 days" (for people who can see charges), and "Issue types" as a round chart.
