@@ -28,6 +28,18 @@ let CO_CACHE = new Map();
 const coById = async id => { id = +id || 1; if (CO_CACHE.has(id)) return CO_CACHE.get(id); const r = (await P("SELECT *, to_char(trial_until,'YYYY-MM-DD') trial_until, to_char(paid_until,'YYYY-MM-DD') paid_until FROM platform.companies WHERE id=$1", [id])).rows[0] || null; if (r) CO_CACHE.set(id, r); return r; };
 const coFromTok = t => { const m = /^k(\d+)x/.exec(String(t || '')); return m ? +m[1] : 1; };
 const SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// login vault: a locked (AES-256-GCM) copy of each password set from now on, readable only by the Super Admin.
+// (Older passwords are stored one-way and can never be read back — the Super Admin resets them to see them.)
+async function pwKey() {
+  let base = process.env.PW_VAULT_KEY || process.env.SESSION_SECRET;
+  if (!base) { base = ((await q(`SELECT v FROM settings WHERE k='pw_vault_key'`)).rows[0] || {}).v; if (!base) { base = crypto.randomBytes(32).toString('hex'); await q(`INSERT INTO settings(k,v) VALUES('pw_vault_key',$1) ON CONFLICT (k) DO NOTHING`, [base]); base = ((await q(`SELECT v FROM settings WHERE k='pw_vault_key'`)).rows[0] || {}).v || base; } }
+  if (!PW_KEYS.has(base)) PW_KEYS.set(base, crypto.scryptSync(String(base), 'rago-login-vault', 32));   // worked out once, not per password
+  return PW_KEYS.get(base);
+}
+const PW_KEYS = new Map();
+const pwLock = async pw => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', await pwKey(), iv), e = Buffer.concat([c.update(String(pw), 'utf8'), c.final()]); return [iv, c.getAuthTag(), e].map(x => x.toString('base64')).join('.'); };
+const pwOpen = async v => { try { const [iv, tag, e] = String(v || '').split('.').map(x => Buffer.from(x, 'base64')); const d = crypto.createDecipheriv('aes-256-gcm', await pwKey(), iv); d.setAuthTag(tag); return Buffer.concat([d.update(e), d.final()]).toString('utf8'); } catch (x) { return null; } };
+const pwKeep = async (uid, pw) => { await q('UPDATE users SET pw_enc=$2, pw_at=now() WHERE id=$1', [uid, await pwLock(pw)]).catch(() => {}); };
 const app = express();
 app.set('trust proxy', 1);
 app.use((req, res, next) => CTX.run({ s: 'public', c: 1 }, next));
@@ -183,9 +195,9 @@ const auth = wrap(async (req, res, next) => {
   if (req.method === 'GET' && !u.brand_id && +req.headers['x-branch'] && !+req.query.brand) req.query.brand = String(+req.headers['x-branch']);   // top branch switcher
   next();
 });
-const me = u => { const pl = planOf(CO_CACHE.get(coId())); return { id: u.id, name: u.name, role: u.role, username: u.username, brand_id: u.brand_id || null, brand: u.brand_name || null, photo_v: u.photo_v || 0,
+const me = u => { const pl = planOf(CO_CACHE.get(coId())); return { id: u.id, name: u.name, role: u.role, username: u.username, email: u.email || null, phone: u.phone || null, brand_id: u.brand_id || null, brand: u.brand_name || null, photo_v: u.photo_v || 0,
   permissions: modPerms(pl, isSuper(u) ? ALL_KEYS : u.permissions), company_id: coId(), company_name: (CO_CACHE.get(coId()) || {}).name || '', owner: SAAS && coId() === 1 && isSuper(u), saas: SAAS, plan: pl }; };
-const pub = u => { const { password_hash, photo, photo_mime, cal_token, ...r } = u; return r; };
+const pub = u => { const { password_hash, photo, photo_mime, cal_token, pw_enc, ...r } = u; return r; };
 
 const tries = {};
 app.post('/api/login', wrap(async (req, res) => {
@@ -222,21 +234,60 @@ app.use('/api', (req, res, next) => (req.path === '/login' || req.path === '/log
 // modules that are whole screens: switched off when the company's plan doesn't include them
 app.use(['/api/mail'], modGate('whatsapp'));
 app.use(['/api/attendance', '/api/leave', '/api/payroll', '/api/advances', '/api/salary'], modGate('attendance'));
+// "new since you last looked" numbers on the menu (Super Admin / Admin), like WhatsApp's unread count
+const NB_CACHE = new Map(), NB_KEYS = ['leads', 'services', 'bill', 'wc', 'proj', 'fv', 'calls', 'att'];
+async function newBadges(req) {
+  const u = req.user; if (!isBoss(u)) return null;
+  const br = brQ(req) || (u.brand_id && !isSuper(u) ? u.brand_id : 0), ck = coId() + ':' + u.id + ':' + br, hit = NB_CACHE.get(ck);
+  if (hit && Date.now() - hit.at < 20000) return hit.v;
+  await q(`CREATE TABLE IF NOT EXISTS menu_seen (user_id INT NOT NULL, k TEXT NOT NULL, at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(user_id, k))`).catch(() => {});
+  const seen = {}; (await q('SELECT k, at FROM menu_seen WHERE user_id=$1', [u.id])).rows.forEach(r => { seen[r.k] = r.at; });
+  const miss = NB_KEYS.filter(k => !seen[k]); if (miss.length) { for (const k of miss) await q(`INSERT INTO menu_seen(user_id,k,at) VALUES($1,$2,now()) ON CONFLICT DO NOTHING`, [u.id, k]); miss.forEach(k => { seen[k] = new Date(); }); }
+  const B = c => br ? ` AND ${c}=${+br}` : '', n = async (sql, at) => { try { return (await q(sql, [at, u.id])).rows[0].n; } catch (e) { return 0; } };
+  const v = {
+    leads: can(u, 'leads') ? await n(`SELECT COUNT(*)::int n FROM leads l WHERE l.created_at>$1 AND $2::int IS NOT NULL${B('l.brand_id')}`, seen.leads) : 0,
+    services: can(u, 'services') ? await n(`SELECT COUNT(*)::int n FROM services s WHERE s.submitted_on>$1 AND COALESCE(s.created_by,0)<>$2${B('s.brand_id')}`, seen.services) : 0,
+    bill: can(u, 'billing') || can(u, 'purchases') ? await n(`SELECT COUNT(*)::int n FROM bl_docs d WHERE d.created_at>$1 AND COALESCE(d.created_by,0)<>$2 AND d.status<>'Draft'${B('d.brand_id')}`, seen.bill) : 0,
+    wc: can(u, 'warranty') ? await n(`SELECT COUNT(*)::int n FROM wc_cases c WHERE c.created_at>$1 AND COALESCE(c.created_by_id,0)<>$2${B('c.brand_id')}`, seen.wc) : 0,
+    proj: can(u, 'projects') ? await n(`SELECT COUNT(*)::int n FROM projects p WHERE p.created_at>$1 AND COALESCE(p.created_by,0)<>$2${B('p.brand_id')}`, seen.proj) : 0,
+    fv: can(u, 'field') || can(u, 'field_team') ? await n(`SELECT COUNT(*)::int n FROM fv_visits v WHERE v.in_at>$1 AND v.user_id<>$2${B('v.brand_id')}`, seen.fv) : 0,
+    calls: can(u, 'calls') ? await n(`SELECT COUNT(*)::int n FROM calls c WHERE c.started_at>$1 AND c.user_id<>$2 AND c.status='pending'${B('c.brand_id')}`, seen.calls) : 0,
+    att: await n(`SELECT COUNT(*)::int n FROM leave_requests r JOIN users u2 ON u2.id=r.user_id WHERE r.status='Pending' AND r.user_id<>$2 AND $1::timestamptz IS NOT NULL${br ? ` AND ${brUserW(+br, 'u2')}` : ''}`, seen.att)
+  };
+  NB_CACHE.set(ck, { at: Date.now(), v }); if (NB_CACHE.size > 2000) NB_CACHE.clear();
+  return v;
+}
+app.post('/api/seen', wrap(async (req, res) => {
+  const k = String((req.body || {}).k || ''); if (!NB_KEYS.includes(k)) return res.json({ ok: true });
+  await q(`CREATE TABLE IF NOT EXISTS menu_seen (user_id INT NOT NULL, k TEXT NOT NULL, at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(user_id, k))`).catch(() => {});
+  await q(`INSERT INTO menu_seen(user_id,k,at) VALUES($1,$2,now()) ON CONFLICT (user_id,k) DO UPDATE SET at=now()`, [req.user.id, k]);
+  for (const key of NB_CACHE.keys()) if (key.startsWith(coId() + ':' + req.user.id + ':')) NB_CACHE.delete(key);
+  res.json({ ok: true });
+}));
 app.get('/api/pulse', wrap(async (req, res) => {
   const r = (await q('SELECT COALESCE(MAX(id),0)::int last, COUNT(*) FILTER (WHERE NOT read)::int unread FROM notifications WHERE user_id=$1', [req.user.id])).rows[0];
-  res.set('Cache-Control', 'no-store').json({ v: VER, last: r.last, unread: r.unread, chat: can(req.user, 'chat') ? await chatUnread(req.user.id).catch(() => 0) : 0, wa: can(req.user, 'whatsapp') ? await waUnread(req.user).catch(() => 0) : 0, wa_last: can(req.user, 'whatsapp') ? ((await q('SELECT COALESCE(MAX(id),0)::int n FROM wa_messages').catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n) : 0, chat_last: (await q('SELECT COALESCE(MAX(id),0)::int n FROM chat_messages')).rows[0].n });
+  res.set('Cache-Control', 'no-store').json({ v: VER, last: r.last, unread: r.unread, nb: await newBadges(req).catch(() => null), chat: can(req.user, 'chat') ? await chatUnread(req.user.id).catch(() => 0) : 0, wa: can(req.user, 'whatsapp') ? await waUnread(req.user).catch(() => 0) : 0, wa_last: can(req.user, 'whatsapp') ? ((await q('SELECT COALESCE(MAX(id),0)::int n FROM wa_messages').catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n) : 0, chat_last: (await q('SELECT COALESCE(MAX(id),0)::int n FROM chat_messages')).rows[0].n });
 }));
 app.get('/api/me', (req, res) => res.json(me(req.user)));
+// Super Admin edits their own name / phone / email from Profile
+app.post('/api/me/profile', superOnly, wrap(async (req, res) => {
+  const b = req.body || {}, name = String(b.name || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+  if (name.length < 2) return res.status(400).json({ error: 'Write your name' });
+  const email = b.email !== undefined ? String(b.email || '').trim().slice(0, 120) || null : undefined, phone = b.phone !== undefined ? String(b.phone || '').trim().slice(0, 20) || null : undefined;
+  if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: 'Email looks wrong' });
+  await q(`UPDATE users SET name=$2${email !== undefined ? ', email=$3' : ''}${phone !== undefined ? `, phone=$${email !== undefined ? 4 : 3}` : ''} WHERE id=$1`, [req.user.id, name, ...(email !== undefined ? [email] : []), ...(phone !== undefined ? [phone] : [])]);
+  res.json({ ok: true, name });
+}));
 app.post('/api/password', wrap(async (req, res) => {
   const { current, next } = req.body || {};
   const ph = ((await q('SELECT password_hash FROM users WHERE id=$1', [req.user.id])).rows[0] || {}).password_hash;
   if (!ph || !verify(String(current || ''), ph)) return res.status(400).json({ error: 'Current password is wrong' });
   if (!next || String(next).length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters' });
-  await q('UPDATE users SET password_hash=$1 WHERE id=$2', [hash(String(next)), req.user.id]); res.json({ ok: true });
+  await q('UPDATE users SET password_hash=$1 WHERE id=$2', [hash(String(next)), req.user.id]); await pwKeep(req.user.id, String(next)); res.json({ ok: true });
 }));
 
 // ---------- leads (Heaven Automation pipeline) ----------
-const LSEL = `SELECT l.id,l.name,l.company,l.brand_id,(SELECT name FROM brands WHERE id=l.brand_id) brand,(SELECT COUNT(*)::int FROM lead_voice v WHERE v.lead_id=l.id) voices,l.phone,l.email,l.source,l.interest,l.address,l.priority,l.stage,l.assigned_to,l.value,to_char(l.follow_up,'YYYY-MM-DD') follow_up,l.last_contact,l.notes,l.lost_reason,l.customer_id,l.created_at,l.lat,l.lng,l.map_url,l.location_by,l.location_on,u.name agent,
+const LSEL = `SELECT l.id,l.name,l.company,l.brand_id,(SELECT name FROM brands WHERE id=l.brand_id) brand,(SELECT COUNT(*)::int FROM lead_voice v WHERE v.lead_id=l.id) voices,l.phone,l.email,l.source,l.interest,l.address,l.priority,l.stage,l.assigned_to,l.value,to_char(l.follow_up,'YYYY-MM-DD') follow_up,l.follow_time,l.follow_to,(SELECT name FROM users WHERE id=l.follow_to) follow_to_name,l.last_contact,l.notes,l.lost_reason,l.customer_id,l.created_at,l.lat,l.lng,l.map_url,l.location_by,l.location_on,u.name agent,
   (SELECT json_build_object('id',fp.id,'user_id',fp.user_id,'user',fu.name,'date',to_char(fp.plan_date,'YYYY-MM-DD'),'status',fp.status) FROM fv_plans fp JOIN users fu ON fu.id=fp.user_id WHERE fp.lead_id=l.id ORDER BY fp.id DESC LIMIT 1) fv_plan
   FROM leads l LEFT JOIN users u ON u.id=l.assigned_to`;
 const digits = v => String(v || '').replace(/\D/g, '');
@@ -260,7 +311,7 @@ const insLead = async (o, uid, brandId) => (await q(`INSERT INTO leads(name,phon
 const leadScope = (u, p) => {
   if (u.role === SUPER) return 'true';
   if ((u.permissions || []).includes('leads_all')) { if (!u.brand_id) return 'true'; p.push(u.brand_id); return `l.brand_id=$${p.length}`; }
-  p.push(u.id); let w = `(l.assigned_to=$${p.length} OR l.created_by=$${p.length} OR EXISTS (SELECT 1 FROM fv_plans fp WHERE fp.lead_id=l.id AND fp.user_id=$${p.length} AND fp.status<>'cancelled'))`;
+  p.push(u.id); let w = `(l.assigned_to=$${p.length} OR l.created_by=$${p.length} OR l.follow_to=$${p.length} OR EXISTS (SELECT 1 FROM fv_plans fp WHERE fp.lead_id=l.id AND fp.user_id=$${p.length} AND fp.status<>'cancelled'))`;
   if (u.brand_id) { p.push(u.brand_id); w += ` AND l.brand_id=$${p.length}`; }
   return w;
 };
@@ -352,6 +403,20 @@ app.post('/api/leads', need('leads'), wrap(async (req, res) => {
   res.json({ id });
 }));
 
+app.post('/api/leads/:id/followup', need('leads'), wrap(async (req, res) => {
+  const l = await leadOK(req, res, req.params.id); if (!l) return;
+  const b = req.body || {}, date = /^\d{4}-\d{2}-\d{2}$/.test(b.date || '') ? b.date : null, time = /^([01]\d|2[0-3]):[0-5]\d$/.test(b.time || '') ? b.time : null;
+  let to = +b.to || req.user.id; const who = (await q('SELECT id, name FROM users WHERE id=$1 AND active', [to])).rows[0]; if (!who) return res.status(400).json({ error: 'Choose who will follow up' });
+  if (l.follow_todo) await q('DELETE FROM todos WHERE id=$1 AND NOT done', [l.follow_todo]).catch(() => {});
+  if (!date) { await q('UPDATE leads SET follow_up=NULL, follow_time=NULL, follow_to=NULL, follow_todo=NULL WHERE id=$1', [l.id]); await leadLog(l.id, req.user.name, '🗓 Next follow-up cleared'); return res.json({ ok: true }); }
+  const td = (await q(`INSERT INTO todos(title,note,kind,due_at,for_user,created_by) VALUES($1,$2,'task',($3::date + $4::time) AT TIME ZONE '${TZ}',$5,$6) RETURNING id`,
+    [`📞 Follow up: ${l.name}${l.company ? ' · ' + l.company : ''}`.slice(0, 200), [l.phone, String(b.note || '').trim().slice(0, 500)].filter(Boolean).join(' · ') || null, date, time || '10:00', who.id, req.user.id])).rows[0];
+  await q('UPDATE leads SET follow_up=$2, follow_time=$3, follow_to=$4, follow_todo=$5 WHERE id=$1', [l.id, date, time, who.id, td.id]);
+  const when = new Date(date + 'T12:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) + (time ? ' ' + new Date('2000-01-01T' + time + ':00Z').toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }) : '');
+  await leadLog(l.id, req.user.name, `🗓 Next follow-up: ${when} → ${who.id === req.user.id ? req.user.name + ' (self)' : who.name}${b.note ? ' · ' + String(b.note).slice(0, 200) : ''}`);
+  if (who.id !== req.user.id) await notifyLink([who.id], '🗓 Lead follow-up for you', `${req.user.name}: follow up ${l.name}${l.company ? ' (' + l.company + ')' : ''} on ${when}`, 'lead:' + l.id).catch(() => {});
+  res.json({ ok: true, follow_up: date, follow_time: time, follow_to: who.id, follow_to_name: who.name });
+}));
 app.get('/api/leads/:id', need('leads'), wrap(async (req, res) => {
   const p = [+req.params.id], sc = leadScope(req.user, p);
   const l = (await q(`${LSEL} WHERE l.id=$1 AND ${sc}`, p)).rows[0];
@@ -489,6 +554,13 @@ async function initV2() {
   ALTER TABLE users ADD COLUMN IF NOT EXISTS salary NUMERIC(12,2) DEFAULT 0;
   ALTER TABLE users ADD COLUMN IF NOT EXISTS join_date DATE;
   ALTER TABLE users ADD COLUMN IF NOT EXISTS pay_brand_id INT;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS pay_info JSONB;
+  ALTER TABLE leads ADD COLUMN IF NOT EXISTS follow_time TEXT;
+  ALTER TABLE leads ADD COLUMN IF NOT EXISTS follow_to INT;
+  ALTER TABLE leads ADD COLUMN IF NOT EXISTS follow_todo INT;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS pw_enc TEXT;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS dob DATE;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS pw_at TIMESTAMPTZ;
   CREATE TABLE IF NOT EXISTS advances (id SERIAL PRIMARY KEY, user_id INT NOT NULL, kind TEXT NOT NULL DEFAULT 'Advance', amount NUMERIC(12,2) NOT NULL,
     given_on DATE NOT NULL DEFAULT CURRENT_DATE, deduct_month TEXT NOT NULL, note TEXT, given_by TEXT, given_by_id INT, created_at TIMESTAMPTZ DEFAULT now());
   CREATE INDEX IF NOT EXISTS idx_adv_user ON advances(user_id, deduct_month);
@@ -602,10 +674,10 @@ async function init() {
 
 // ---------- meta ----------
 // technicians are shared by every brand; `busy` = brands where they have an open job right now
-const techList = async () => {
+const techList = async br => {
   const r = (await q(`SELECT u.id,u.name,u.photo_v, s.brand_id, b.name brand, s.ticket_no FROM users u
     LEFT JOIN services s ON (s.technician_id=u.id OR s.helper_id=u.id) AND s.status=ANY($1::text[])
-    LEFT JOIN brands b ON b.id=s.brand_id WHERE u.role='Technician' AND u.active ORDER BY u.name, s.id`, [OPEN_ST])).rows;
+    LEFT JOIN brands b ON b.id=s.brand_id WHERE u.role='Technician' AND u.active${+br ? ' AND ' + brUserW(+br) : ''} ORDER BY u.name, s.id`, [OPEN_ST])).rows;
   const m = new Map();
   for (const x of r) {
     const t = m.get(x.id) || { id: x.id, name: x.name, photo_v: x.photo_v, busy: [] }; m.set(x.id, t);
@@ -631,7 +703,7 @@ app.get('/api/meta', wrap(async (req, res) => {
   const ag = await q(`SELECT id,name FROM users WHERE role IN ('${SUPER}','Admin','Sales Admin','Sales') AND active ORDER BY name`);
   let it = { rows: [] }; try { it = await q('SELECT id,name FROM issue_types ORDER BY id'); } catch (e) { /* table missing: fall back to defaults */ }
   const ISSUE_TYPES = it.rows, JT = (await q('SELECT id,name FROM job_types ORDER BY id')).rows, brands = (await q('SELECT id,name FROM brands ORDER BY id')).rows;
-  res.json({ SERVICE_TYPES: ISSUE_TYPES.length ? ISSUE_TYPES.map(r => r.name) : SERVICE_TYPES, ISSUE_TYPES, JOB_TYPES: JT.map(r => r.name), JOB_TYPE_ROWS: JT, brands, VISIT_TYPES, STATUSES, APPROVALS, BANKS: ST().BANKS, ROLES, PERMS, DEFAULTS: roleDefaults(), CUSTOM_ROLES: ST().CUSTOM_ROLES, TECH_KEYS, STAFF_KEYS, LEAD_STAGES, LEAD_PRIORITIES, LEAD_SOURCES: ST().LEAD_SOURCES, LEAD_INTERESTS: ST().LEAD_INTERESTS, LEAVE_TYPES, technicians: await techList(), agents: ag.rows });
+  res.json({ SERVICE_TYPES: ISSUE_TYPES.length ? ISSUE_TYPES.map(r => r.name) : SERVICE_TYPES, ISSUE_TYPES, JOB_TYPES: JT.map(r => r.name), JOB_TYPE_ROWS: JT, brands, VISIT_TYPES, STATUSES, APPROVALS, BANKS: ST().BANKS, ROLES, PERMS, DEFAULTS: roleDefaults(), CUSTOM_ROLES: ST().CUSTOM_ROLES, TECH_KEYS, STAFF_KEYS, LEAD_STAGES, LEAD_PRIORITIES, LEAD_SOURCES: ST().LEAD_SOURCES, LEAD_INTERESTS: ST().LEAD_INTERESTS, LEAVE_TYPES, technicians: await techList(brQ(req)), agents: ag.rows });
 }));
 
 // issue types (for services) and job types (for jobs): add = Super Admin or "Add issue types & job types"; delete = Super Admin only
@@ -708,7 +780,13 @@ const payFields = (me, b, cur) => {
   if (b.att_rules && typeof b.att_rules === 'object') { const c = cleanRules(b.att_rules, cur && cur.att_rules); if (c.error) o.error = c.error; else o.att_rules = c.rules; }
   return o;
 };
-app.get('/api/users', need('team'), wrap(async (req, res) => res.json((await q(`SELECT u.id,u.name,u.email,u.phone,u.role,u.job_role,u.username,u.permissions,u.active,u.brand_id,u.photo_v,u.created_at,u.pay_brand_id,to_char(u.join_date,'YYYY-MM-DD') join_date,${isSuper(req.user) ? 'u.salary, u.att_rules' : 'NULL salary'}, COALESCE(b.name, pb.name) brand FROM users u LEFT JOIN brands b ON b.id=u.brand_id LEFT JOIN brands pb ON pb.id=u.pay_brand_id WHERE true${brUserSQL(req)} ORDER BY u.active DESC, u.role, u.name`)).rows.map(pub).map(fvRateAdd(req.user, await fvCfg())))));
+app.get('/api/users/logins', superOnly, wrap(async (req, res) => {
+  const rows = (await q(`SELECT u.id, u.name, u.role, u.username, u.active, u.photo_v, u.pw_enc, u.pw_at, COALESCE(b.name, pb.name) brand FROM users u LEFT JOIN brands b ON b.id=u.brand_id LEFT JOIN brands pb ON pb.id=u.pay_brand_id WHERE u.name<>'Deleted user'${brUserSQL(req)} ORDER BY u.active DESC, (u.role=$1) DESC, u.name`, [SUPER])).rows;
+  const out = []; for (const r of rows) { const { pw_enc, ...x } = r; out.push({ ...x, password: pw_enc ? await pwOpen(pw_enc) : null }); }
+  pev('logins_viewed', req.user.name, { n: out.length }).catch(() => {});
+  res.set('Cache-Control', 'no-store').json(out);
+}));
+app.get('/api/users', need('team'), wrap(async (req, res) => res.json((await q(`SELECT u.id,u.name,u.email,u.phone,u.role,u.job_role,u.username,u.permissions,u.active,u.brand_id,u.photo_v,u.created_at,u.pay_brand_id,to_char(u.join_date,'YYYY-MM-DD') join_date,to_char(u.dob,'YYYY-MM-DD') dob,${isSuper(req.user) ? 'u.salary, u.att_rules, u.pay_info' : 'NULL salary'}, COALESCE(b.name, pb.name) brand FROM users u LEFT JOIN brands b ON b.id=u.brand_id LEFT JOIN brands pb ON pb.id=u.pay_brand_id WHERE true${brUserSQL(req)} ORDER BY u.active DESC, u.role, u.name`)).rows.map(pub).map(fvRateAdd(req.user, await fvCfg())))));
 app.post('/api/users', need('team'), wrap(async (req, res) => {
   const b = req.body || {};
   if (!b.name || !b.email || !b.phone) return res.status(400).json({ error: 'Name, email and phone are required' });
@@ -731,10 +809,14 @@ app.post('/api/users', need('team'), wrap(async (req, res) => {
   const jr = jobRole(b.role, b.job_role);
   await P('INSERT INTO platform.logins(username, company_id) VALUES(lower($1),$2) ON CONFLICT DO NOTHING', [username, coId()]);
   pev('user_added', req.user.name, { name: b.name, role: b.role }).catch(() => {});
+  const pinfo = cleanPayInfo(b.pay_info, {}), pie = payInfoErr(pinfo); if (pie) return res.status(400).json({ error: pie });
   const r = await q('INSERT INTO users(name,email,phone,role,username,password_hash,permissions,brand_id,salary,join_date,pay_brand_id,att_rules,job_role) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *',
     [b.name.trim(), b.email.trim(), b.phone.trim(), b.role, username, hash(password), cleanPerms(b.role, Array.isArray(b.permissions) ? b.permissions : jr ? (ST().CUSTOM_ROLES.find(x => x.name === jr) || {}).perms : undefined), br.id, pay.salary ?? 0, pay.join_date ?? null, pay.pay_brand_id ?? br.id, pay.att_rules ? JSON.stringify(pay.att_rules) : null, jr]);
   if (isSuper(req.user) && b.fv_rate !== undefined) await fvSetRate(r.rows[0].id, b.fv_rate);
-  res.json({ user: pub(r.rows[0]), credentials: { username, password } });
+  if (b.pay_info) await q('UPDATE users SET pay_info=$2 WHERE id=$1', [r.rows[0].id, JSON.stringify(pinfo)]);
+  await pwKeep(r.rows[0].id, password);
+  if (isDate(b.dob)) await q('UPDATE users SET dob=$2 WHERE id=$1', [r.rows[0].id, b.dob]);
+  res.json({ user: pub({ ...r.rows[0], pay_info: isSuper(req.user) ? pinfo : undefined }), credentials: { username, password } });
 }));
 app.patch('/api/users/:id', need('team'), wrap(async (req, res) => {
   const b = req.body || {}, cur = (await q('SELECT * FROM users WHERE id=$1', [req.params.id])).rows[0];
@@ -756,6 +838,8 @@ app.patch('/api/users/:id', need('team'), wrap(async (req, res) => {
     [b.name || cur.name, b.email ?? cur.email, b.phone ?? cur.phone, role, cleanPerms(role, b.permissions ?? cur.permissions), b.active ?? cur.active, br.id,
      pay.salary ?? cur.salary, pay.join_date !== undefined ? pay.join_date : cur.join_date, pay.pay_brand_id !== undefined ? pay.pay_brand_id : (cur.pay_brand_id ?? br.id), cur.id]);
   if (pay.att_rules) await q('UPDATE users SET att_rules=$2 WHERE id=$1', [cur.id, JSON.stringify(pay.att_rules)]);
+  if (b.dob !== undefined) await q('UPDATE users SET dob=$2 WHERE id=$1', [cur.id, isDate(b.dob) ? b.dob : null]);
+  if (b.pay_info && isSuper(req.user)) { const pi = cleanPayInfo(b.pay_info, cur.pay_info), pe = payInfoErr(pi); if (pe) return res.status(400).json({ error: pe }); await q('UPDATE users SET pay_info=$2 WHERE id=$1', [cur.id, JSON.stringify(pi)]); }
   if (isSuper(req.user) && b.fv_rate !== undefined) await fvSetRate(cur.id, b.fv_rate);
   if (b.job_role !== undefined || role !== cur.role) await q('UPDATE users SET job_role=$2 WHERE id=$1', [cur.id, jobRole(role, b.job_role !== undefined ? b.job_role : cur.job_role)]);
   if ((b.active ?? cur.active) === false && cur.active) { await q('DELETE FROM push_subs WHERE user_id=$1', [cur.id]).catch(() => {}); }   // disabled → signed out everywhere (every request checks "active")
@@ -765,7 +849,7 @@ app.post('/api/users/:id/reset', need('team'), wrap(async (req, res) => {
   const u = (await q('SELECT * FROM users WHERE id=$1', [req.params.id])).rows[0];
   if (!u) return res.status(404).json({ error: 'Not found' });
   if (!manages(req.user, u.role)) return res.status(403).json({ error: 'Only the Super Admin can reset admin passwords' });
-  const password = randPw(); await q('UPDATE users SET password_hash=$1 WHERE id=$2', [hash(password), u.id]);
+  const password = randPw(); await q('UPDATE users SET password_hash=$1 WHERE id=$2', [hash(password), u.id]); await pwKeep(u.id, password);
   res.json({ credentials: { username: u.username, password }, user: pub(u) });
 }));
 app.delete('/api/users/:id', superOnly, wrap(async (req, res) => {
@@ -913,7 +997,7 @@ app.get('/api/dashboard', need('dashboard'), wrap(async (req, res) => {
 // service engineers: who is free (no open job), who is busy and on what, who is away today
 app.get('/api/services/engineers', need('service_assign', 'service_create', 'service_edit'), wrap(async (req, res) => {
   if (isTech(req.user)) return res.status(403).json({ error: 'Not allowed' });
-  const techs = await techList(), today = await todayIST(), mb = req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : null;
+  const techs = await techList(brQ(req)), today = await todayIST(), mb = req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : null;
   const info = {}; (await q(`SELECT id, phone FROM users WHERE role='Technician' AND active`)).rows.forEach(u => { info[u.id] = u; });
   const att = {}; (await q(`SELECT user_id, to_char(check_in AT TIME ZONE '${TZ}','HH24:MI') cin, to_char(check_out AT TIME ZONE '${TZ}','HH24:MI') cout, status FROM attendance WHERE day=$1`, [today])).rows.forEach(a => { att[a.user_id] = a; });
   const jobs = (await q(`SELECT s.id, s.ticket_no, s.status, s.brand_id, b.name brand, s.technician_id, s.helper_id, s.service_type, c.name customer, c.city
@@ -1075,6 +1159,7 @@ app.patch('/api/services/:id', need('service_edit', 'service_assign'), wrap(asyn
       if (adm.length) await notify(adm, '👔 MD allocated a service', `${where} → ${tn}${hn ? ' + helper ' + hn : ''}`, cur.id);
     }
   }
+  if ((await q('SELECT 1 FROM chats WHERE service_id=$1', [cur.id])).rows.length) { const ns = (await q('SELECT * FROM services WHERE id=$1', [cur.id])).rows[0]; if (ns) await svcChat(ns).catch(() => {}); }   // engineer changed → ticket chat members follow
   res.json({ ok: true });
 }));
 
@@ -1734,6 +1819,36 @@ async function offDaysFor(uid, R, from, to) {
   return d => on.has(d) || (wday(d) === R.week_off && !cancel.has(d));
 }
 const ADV_KINDS = ['Advance', 'Petrol Advance'];
+// ---------- statutory deductions (PF, ESI, Professional Tax, TDS). Rates are editable by the Super Admin; check them with your accountant ----------
+const STAT_DEF = { pf_rate: 12, pf_er_rate: 12, pf_basic_pct: 50, pf_cap: 15000, esi_rate: 0.75, esi_er_rate: 3.25, esi_limit: 21000, pt_state: 'Tamil Nadu', pt_mode: 'monthly',
+  // Tamil Nadu: half-yearly income → tax for the half year
+  pt_slabs: [[21000, 0], [30000, 180], [45000, 425], [60000, 930], [75000, 1025], [null, 1250]] };
+const statCfg = async () => { let o = {}; try { o = JSON.parse(((await q(`SELECT v FROM settings WHERE k='pay_stat'`)).rows[0] || {}).v || '{}'); } catch (e) {} return { ...STAT_DEF, ...o }; };
+const PI_KEYS = ['bank_name', 'account_name', 'account_no', 'ifsc', 'upi', 'pan', 'uan', 'esi_no'];
+const cleanPayInfo = (b, cur) => { const o = { ...(cur || {}) }; if (!b || typeof b !== 'object') return o;
+  PI_KEYS.forEach(k => { if (b[k] !== undefined) o[k] = String(b[k] || '').trim().slice(0, 60) || null; });
+  if (o.ifsc) o.ifsc = o.ifsc.toUpperCase(); if (o.pan) o.pan = o.pan.toUpperCase();
+  ['pf_on', 'esi_on', 'pt_on'].forEach(k => { if (b[k] !== undefined) o[k] = !!b[k]; });
+  if (b.tds_mode !== undefined) o.tds_mode = ['auto', 'fixed', 'off'].includes(b.tds_mode) ? b.tds_mode : 'off';
+  if (b.tds_fixed !== undefined) o.tds_fixed = Math.max(0, Math.round(+b.tds_fixed || 0));
+  if (b.regime !== undefined) o.regime = b.regime === 'old' ? 'old' : 'new';
+  return o; };
+const payInfoErr = o => o.ifsc && !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(o.ifsc) ? 'IFSC code looks wrong (11 characters, e.g. SBIN0001234)' : o.pan && !/^[A-Z]{5}\d{4}[A-Z]$/.test(o.pan) ? 'PAN looks wrong (e.g. ABCDE1234F)' : o.account_no && !/^\d{6,20}$/.test(String(o.account_no).replace(/\s/g, '')) ? 'Bank account number should be 6–20 digits' : null;
+// income tax estimate for the year (FY 2025-26 slabs, standard deduction, rebate, 4% cess) → per month
+function tdsYear(annual, regime) {
+  const slab = (x, S) => { let t = 0, lo = 0; for (const [hi, r] of S) { if (x <= lo) break; t += (Math.min(x, hi ?? Infinity) - lo) * r; lo = hi ?? Infinity; } return t; };
+  if (regime === 'old') { const ti = Math.max(0, annual - 50000); let t = slab(ti, [[250000, 0], [500000, .05], [1000000, .2], [null, .3]]); if (ti <= 500000) t = 0; return Math.round(t * 1.04); }
+  const ti = Math.max(0, annual - 75000); let t = slab(ti, [[400000, 0], [800000, .05], [1200000, .1], [1600000, .15], [2000000, .2], [2400000, .25], [null, .3]]); if (ti <= 1200000) t = 0; return Math.round(t * 1.04);
+}
+function statFor(u, earned, monthlySalary, C, m) {
+  const P = u.pay_info || {}, o = { pf: 0, pf_er: 0, esi: 0, esi_er: 0, pt: 0, tds: 0 };
+  if (P.pf_on) { const w = Math.min(earned * C.pf_basic_pct / 100, C.pf_cap || Infinity); o.pf = Math.round(w * C.pf_rate / 100); o.pf_er = Math.round(w * C.pf_er_rate / 100); o.pf_wage = Math.round(w); }
+  if (P.esi_on && monthlySalary <= C.esi_limit) { o.esi = Math.ceil(earned * C.esi_rate / 100); o.esi_er = Math.ceil(earned * C.esi_er_rate / 100); }
+  if (P.pt_on) { const half = monthlySalary * 6; const sl = (C.pt_slabs || []).find(x => x[0] == null || half <= x[0]) || [null, 0]; const hy = +sl[1] || 0;
+    o.pt = C.pt_mode === 'half-yearly' ? (['09', '03'].includes(String(m).slice(5, 7)) ? hy : 0) : Math.round(hy / 6); }
+  if (P.tds_mode === 'fixed') o.tds = +P.tds_fixed || 0; else if (P.tds_mode === 'auto') o.tds = Math.round(tdsYear(monthlySalary * 12, P.regime) / 12);
+  o.total = o.pf + o.esi + o.pt + o.tds; o.employer = o.pf_er + o.esi_er; return o;
+}
 const r2 = v => Math.round(v * 100) / 100;
 async function salaryFor(u, m, today, start, off) {
   const x = await monthFor(u, m, today, start, off), S = x.summary, sal = Number(u.salary) || 0, R = x.rules;
@@ -1756,14 +1871,16 @@ async function salaryFor(u, m, today, start, off) {
     { k: 'perm', label: R.perm_on ? `Permissions beyond ${R.free_perms} free (half day each)` : 'Permissions (no deduction)', qty: extraPerm, rate: half, of: perms },
   ].map(l => ({ ...l, rate: r2(l.rate), amount: r2(l.qty * l.rate) }));
   const otH = r2((S.ot_min || 0) / 60), otAmt = R.ot_on ? r2(otH * (+R.ot_rate || 0)) : 0;
-  const attDed = r2(lines.reduce((t, l) => t + l.amount, 0)), net = r2(gross + otAmt - attDed - advN - advP);
+  const attDed = r2(lines.reduce((t, l) => t + l.amount, 0)), earned = Math.max(0, gross + otAmt - attDed), C = await statCfg();
+  if (u.pay_info === undefined) u.pay_info = ((await q('SELECT pay_info FROM users WHERE id=$1', [u.id])).rows[0] || {}).pay_info;
+  const stat = statFor(u, earned, sal, C, m), net = r2(gross + otAmt - attDed - advN - advP - stat.total);
   return { user_id: u.id, month: m, salary: sal, per_day: r2(perDay), half_day: r2(half), join_date: jd, not_joined_days: notJoined, gross: r2(gross),
     leave_days: S.leave, paid_leave_used: freeL, permissions: perms, absent: S.absent, half_days: S.half, present: S.present, working: S.working,
     ot: { on: !!R.ot_on, minutes: S.ot_min || 0, hours: otH, rate: +R.ot_rate || 0, amount: otAmt, days: inM.filter(d => d.ot > 0).map(d => ({ d: d.d, min: d.ot, out: d.out })) },
-    lines, att_deduction: attDed, advances: adv, advance: r2(advN), petrol: r2(advP), net, final: m < today.slice(0, 7),
+    lines, att_deduction: attDed, advances: adv, advance: r2(advN), petrol: r2(advP), stat, statutory: stat.total, earned: r2(earned), net, final: m < today.slice(0, 7),
     rules: { ...PAY_RULES, paid_leaves: R.paid_leaves, free_permissions: R.free_perms, leave_on: R.leave_on, perm_on: R.perm_on, ot_on: R.ot_on, ot_rate: R.ot_rate, shift: R.shift_on ? `${R.in}–${R.out} (+${R.grace} min)` : null, week_off: WDN[R.week_off] } };
 }
-const PSEL = `SELECT u.id,u.name,u.role,u.salary,u.att_rules,u.created_at,u.photo_v,u.brand_id,u.pay_brand_id,to_char(u.join_date,'YYYY-MM-DD') join_date, COALESCE(pb.name,b.name) pay_brand
+const PSEL = `SELECT u.id,u.name,u.role,u.salary,u.att_rules,u.pay_info,u.created_at,u.photo_v,u.brand_id,u.pay_brand_id,to_char(u.join_date,'YYYY-MM-DD') join_date, COALESCE(pb.name,b.name) pay_brand
   FROM users u LEFT JOIN brands b ON b.id=u.brand_id LEFT JOIN brands pb ON pb.id=u.pay_brand_id`;
 const slipFor = async (uid, m) => { const today = await todayIST(), u = (await q(`${PSEL} WHERE u.id=$1`, [uid])).rows[0]; return u ? { user: u, ...(await salaryFor(u, m, today, await attStart(), await office())) } : null; };
 const moneyIN = v => '₹' + Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 });
@@ -1778,7 +1895,16 @@ app.get('/api/payroll', payNeed, wrap(async (req, res) => {
   const users = (await q(`${PSEL} WHERE ${w} ORDER BY COALESCE(pb.name,b.name) NULLS LAST, u.name`, p)).rows, rows = [];
   for (const u of users) rows.push({ user: u, ...(await salaryFor(u, m, today, start, off)) });
   const T = k => r2(rows.reduce((t, r) => t + Number(r[k]), 0));
-  res.set('Cache-Control', 'no-store').json({ month: m, today, rows, totals: { salary: T('salary'), gross: T('gross'), att_deduction: T('att_deduction'), advance: T('advance'), petrol: T('petrol'), net: T('net') }, rules: PAY_RULES });
+  res.set('Cache-Control', 'no-store').json({ month: m, today, rows, totals: { salary: T('salary'), gross: T('gross'), att_deduction: T('att_deduction'), advance: T('advance'), petrol: T('petrol'), statutory: T('statutory'), employer: r2(rows.reduce((t, r) => t + (r.stat ? r.stat.employer : 0), 0)), net: T('net') }, rules: PAY_RULES, stat_cfg: await statCfg() });
+}));
+app.get('/api/payroll/stat', payNeed, wrap(async (req, res) => res.json(await statCfg())));
+app.post('/api/payroll/stat', superOnly, wrap(async (req, res) => {
+  const b = req.body || {}, n = (k, lo, hi) => b[k] !== undefined ? Math.min(hi, Math.max(lo, +b[k] || 0)) : undefined, o = {};
+  [['pf_rate', 0, 30], ['pf_er_rate', 0, 30], ['pf_basic_pct', 1, 100], ['pf_cap', 0, 1e7], ['esi_rate', 0, 10], ['esi_er_rate', 0, 10], ['esi_limit', 0, 1e7]].forEach(([k, lo, hi]) => { const v = n(k, lo, hi); if (v !== undefined) o[k] = v; });
+  if (b.pt_state !== undefined) o.pt_state = String(b.pt_state).slice(0, 40); if (['monthly', 'half-yearly'].includes(b.pt_mode)) o.pt_mode = b.pt_mode;
+  if (Array.isArray(b.pt_slabs)) o.pt_slabs = b.pt_slabs.slice(0, 12).map(x => [x[0] === null || x[0] === '' ? null : Math.max(0, +x[0] || 0), Math.max(0, +x[1] || 0)]);
+  const cur = await statCfg(), all = { ...cur, ...o };
+  await q(`INSERT INTO settings(k,v) VALUES('pay_stat',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(all)]); res.json(all);
 }));
 app.get('/api/payroll/slip', wrap(async (req, res) => {
   const today = await todayIST(), m = isMonth(req.query.month) ? req.query.month : today.slice(0, 7), uid = +req.query.user || req.user.id;
@@ -2049,7 +2175,7 @@ const t12s = t => { const [h, m] = String(t || '0:0').split(':').map(Number); re
 const fdIN = d => new Date(d + 'T12:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', weekday: 'short' });
 app.get('/api/leave', wrap(async (req, res) => {
   const all = req.query.all && canAtt(req.user), p = [], w = [];
-  if (all && brQ(req)) w.push(`(u.brand_id=${brQ(req)} OR u.pay_brand_id=${brQ(req)})`);
+  if (all && brQ(req)) w.push(brUserW(brQ(req)));
   if (!all) { p.push(req.user.id); w.push(`r.user_id=$${p.length}`); }
   if (['Pending', 'Approved', 'Rejected', 'Cancelled'].includes(req.query.status)) { p.push(req.query.status); w.push(`r.status=$${p.length}`); }
   if (isMonth(req.query.month)) { p.push(req.query.month + '-01'); w.push(`r.to_date>=$${p.length}::date AND r.from_date<($${p.length}::date + interval '1 month')`); }
@@ -2098,6 +2224,22 @@ app.post('/api/leave', wrap(async (req, res) => {
   res.json({ id: r.rows[0].id });
 }));
 // company leave / permission (festival etc.) — given by the Super Admin to everyone or chosen people; never counted against anyone
+app.get('/api/company-leave', wrap(async (req, res) => {
+  if (!isSuper(req.user) && !canAtt(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const y = /^\d{4}$/.test(req.query.year || '') ? req.query.year : (await todayIST()).slice(0, 4);
+  const rows = (await q(`SELECT r.kind, r.reason, to_char(r.from_date,'YYYY-MM-DD') from_date, to_char(r.to_date,'YYYY-MM-DD') to_date, r.from_time, r.to_time, r.decided_by,
+      MIN(r.decided_at) given_at, COUNT(*)::int n, json_agg(json_build_object('id',r.id,'user_id',u.id,'name',u.name,'role',u.role,'photo_v',u.photo_v) ORDER BY u.name) people
+    FROM leave_requests r JOIN users u ON u.id=r.user_id WHERE r.company AND r.status='Approved' AND EXTRACT(YEAR FROM r.from_date)=$1${brQ(req) ? ' AND ' + brUserW(brQ(req)) : ''}
+    GROUP BY r.kind, r.reason, r.from_date, r.to_date, r.from_time, r.to_time, r.decided_by ORDER BY r.from_date DESC, MIN(r.decided_at) DESC LIMIT 200`, [y])).rows;
+  const all = (await q(`SELECT COUNT(*)::int n FROM users WHERE active AND role<>$1`, [SUPER])).rows[0].n;
+  res.set('Cache-Control', 'no-store').json({ year: y, items: rows.map(x => ({ ...x, everyone: x.n >= all })), staff: all });
+}));
+app.post('/api/company-leave/cancel', superOnly, wrap(async (req, res) => {
+  const ids = (Array.isArray((req.body || {}).ids) ? req.body.ids : []).map(Number).filter(Boolean); if (!ids.length) return res.status(400).json({ error: 'Nothing chosen' });
+  const r = await q(`UPDATE leave_requests SET status='Cancelled', decided_by=$2, decided_at=now() WHERE company AND id=ANY($1) RETURNING user_id`, [ids, req.user.name]);
+  if (r.rowCount) await notifyLink([...new Set(r.rows.map(x => x.user_id))], '↩ Company leave / permission cancelled', `${req.user.name} cancelled a leave / permission given by the company`, 'att').catch(() => {});
+  res.json({ ok: true, n: r.rowCount });
+}));
 app.post('/api/company-leave', superOnly, wrap(async (req, res) => {
   const b = req.body || {}, kind = b.kind === 'Permission' ? 'Permission' : 'Leave', from = b.from_date, to = kind === 'Leave' && isDate(b.to_date) ? b.to_date : from;
   if (!isDate(from) || to < from) return res.status(400).json({ error: 'Choose the date' });
@@ -2187,6 +2329,7 @@ async function initChat() {
     deleted BOOLEAN DEFAULT false, created_at TIMESTAMPTZ DEFAULT now());
   CREATE INDEX IF NOT EXISTS idx_cm_chat ON chat_messages(chat_id, id);
   ALTER TABLE chats ADD COLUMN IF NOT EXISTS lead_id INT UNIQUE;
+  ALTER TABLE chats ADD COLUMN IF NOT EXISTS service_id INT UNIQUE;
   CREATE INDEX IF NOT EXISTS idx_cmem_user ON chat_members(user_id);
   CREATE TABLE IF NOT EXISTS holidays (id SERIAL PRIMARY KEY, day DATE NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'Festival',
     is_holiday BOOLEAN DEFAULT false, emoji TEXT, greeting TEXT, created_at TIMESTAMPTZ DEFAULT now(), UNIQUE(day, name));`);
@@ -2231,7 +2374,8 @@ app.get('/api/chats', need('chat'), wrap(async (req, res) => {
     const ok = new Set(cids.length ? (await q(`SELECT c.id FROM chats c WHERE c.id=ANY($1) AND (c.kind='all'
       OR (c.lead_id IS NOT NULL AND EXISTS (SELECT 1 FROM leads l WHERE l.id=c.lead_id AND (l.brand_id=${N} OR l.brand_id IS NULL)))
       OR (c.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects p WHERE p.id=c.project_id AND (p.brand_id=${N} OR p.brand_id IS NULL)))
-      OR (c.lead_id IS NULL AND c.project_id IS NULL AND EXISTS (SELECT 1 FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=c.id AND m.user_id<>$2 AND u.role<>$3 AND ${brUserW(N)})))`, [cids, uid, SUPER])).rows.map(r => r.id) : []);
+      OR (c.service_id IS NOT NULL AND EXISTS (SELECT 1 FROM services sv WHERE sv.id=c.service_id AND (sv.brand_id=${N} OR sv.brand_id IS NULL)))
+      OR (c.lead_id IS NULL AND c.project_id IS NULL AND c.service_id IS NULL AND EXISTS (SELECT 1 FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=c.id AND m.user_id<>$2 AND u.role<>$3 AND ${brUserW(N)})))`, [cids, uid, SUPER])).rows.map(r => r.id) : []);
     for (let i = rows.length - 1; i >= 0; i--) if (!ok.has(rows[i].id)) rows.splice(i, 1);
   }
   const ids = rows.map(r => r.id), last = {};
@@ -2415,6 +2559,23 @@ async function leadChat(l) {
   await q('DELETE FROM chat_members WHERE chat_id=$1 AND NOT (user_id=ANY($2))', [c.id, act]);
   return c;
 }
+async function svcChat(s) {
+  const cu = s.customer_id ? (await q('SELECT name, company FROM customers WHERE id=$1', [s.customer_id])).rows[0] || {} : {};
+  const name = `Ticket #${s.ticket_no} · ${cu.company || cu.name || 'Customer'}`.slice(0, 80);
+  let c = (await q('SELECT * FROM chats WHERE service_id=$1', [s.id])).rows[0];
+  if (!c) c = (await q(`INSERT INTO chats(kind,name,service_id,created_by) VALUES('service',$1,$2,$3) ON CONFLICT (service_id) DO UPDATE SET name=EXCLUDED.name RETURNING *`, [name, s.id, s.created_by || null])).rows[0];
+  else if (c.name !== name) await q('UPDATE chats SET name=$2 WHERE id=$1', [c.id, name]);
+  const adm = (await q(`SELECT id FROM users WHERE active AND (role=$1 OR (role='Admin' AND (brand_id IS NULL OR brand_id=$2)))`, [SUPER, s.brand_id || 0])).rows.map(r => r.id);
+  const ids = [...new Set([...adm, s.technician_id, s.helper_id, s.created_by].filter(Boolean))];
+  const act = (await q('SELECT id FROM users WHERE active AND id=ANY($1)', [ids])).rows.map(r => r.id);
+  for (const id of act) await q('INSERT INTO chat_members(chat_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING', [c.id, id]);
+  await q('DELETE FROM chat_members WHERE chat_id=$1 AND NOT (user_id=ANY($2))', [c.id, act]);
+  return c;
+}
+app.post('/api/services/:id/chat', wrap(async (req, res) => {
+  const s = await mine(req, res); if (!s) return;
+  const c = await svcChat(s); res.json({ id: c.id });
+}));
 app.post('/api/leads/:id/chat', need('leads'), wrap(async (req, res) => {
   const l = await leadOK(req, res, req.params.id); if (!l) return;
   const c = await leadChat(l); res.json({ id: c.id });
@@ -2518,6 +2679,8 @@ const HOLIDAY_SEED = [
   ['2027-12-25', 'Christmas', G, true, '🎄', 'Merry Christmas! Wishing you joy and peace.'],
   ['2027-12-31', "New Year's Eve", SP, false, '🥳', 'Thank you for a great 2027!'],
 ];
+const bdayToday = async today => { const md = today.slice(5), leap = (y => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0)(+today.slice(0, 4));
+  return (await q(`SELECT id, name, photo_v, role FROM users WHERE active AND dob IS NOT NULL AND (to_char(dob,'MM-DD')=$1 ${!leap && md === '02-28' ? "OR to_char(dob,'MM-DD')='02-29'" : ''}) ORDER BY name`, [md])).rows; };
 const HCOLS = `id, to_char(day,'YYYY-MM-DD') AS day, name, kind, is_holiday, emoji, greeting, brand_id, (SELECT name FROM brands b WHERE b.id=holidays.brand_id) brand`;
 const officeHolidays = async (from, to, br) => { const o = {}; (await q(`SELECT ${HCOLS} FROM holidays WHERE is_holiday AND day BETWEEN $1 AND $2${+br ? ` AND (brand_id IS NULL OR brand_id=${+br})` : ''}`, [from, to])).rows.forEach(h => { o[h.day] = o[h.day] ? o[h.day] + ' · ' + h.name : h.name; }); return o; };
 app.get('/api/holidays', wrap(async (req, res) => {
@@ -2569,6 +2732,45 @@ const DAILY = [
   ['🌟', 'Your work today builds the name of our company tomorrow.'],
 ];
 const GREET_TIME = h => h < 12 ? ['Good morning', '🌅'] : h < 16 ? ['Good afternoon', '🌤️'] : h < 20 ? ['Good evening', '🌇'] : ['Good night', '🌙'];
+// ---------- 🏆 champions: best performers of yesterday / this month, shown to everyone (Platinum · Gold · Silver) ----------
+async function awardsFor(from, to) {
+  const one = async (sql, p) => { try { return (await q(sql, p)).rows; } catch (e) { return []; } };
+  const users = (await q(`SELECT id, name, role, photo_v FROM users WHERE active AND role<>$1`, [SUPER])).rows, byId = Object.fromEntries(users.map(u => [u.id, u])), byName = Object.fromEntries(users.map(u => [u.name, u]));
+  const D = c => `(${c} AT TIME ZONE '${TZ}')::date BETWEEN $1 AND $2`, P = [from, to];
+  const top = (rows, fmt) => rows.map(r => ({ u: r.uid != null ? byId[r.uid] : byName[r.nm], v: Number(r.v) || 0 })).filter(x => x.u && x.v > 0).sort((a, b) => b.v - a.v).slice(0, 3).map(x => ({ id: x.u.id, name: x.u.name, role: x.u.role, photo_v: x.u.photo_v, v: x.v, label: fmt(x.v) }));
+  const money = v => '₹' + Math.round(v).toLocaleString('en-IN'), n = w => v => v + ' ' + w + (v === 1 ? '' : 's');
+  const col = {}; for (const r of [...await one(`SELECT received_by nm, SUM(amount)::float v FROM payments WHERE paid_on BETWEEN $1 AND $2 AND received_by IS NOT NULL GROUP BY 1`, P), ...await one(`SELECT p.by_name nm, SUM(p.amount)::float v FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE d.type<>'purchase' AND p.pay_date BETWEEN $1 AND $2 AND p.by_name IS NOT NULL GROUP BY 1`, P)]) col[r.nm] = (col[r.nm] || 0) + r.v;
+  const single = from === to;
+  const att = single
+    ? await one(`SELECT a.user_id uid, -EXTRACT(EPOCH FROM (a.check_in AT TIME ZONE '${TZ}')::time)::float v, to_char(a.check_in AT TIME ZONE '${TZ}','HH12:MI AM') t FROM attendance a WHERE a.day=$1 AND a.check_in IS NOT NULL AND $2::date IS NOT NULL`, P)
+    : await one(`SELECT a.user_id uid, COUNT(*)::int v FROM attendance a WHERE a.day BETWEEN $1 AND $2 AND a.check_in IS NOT NULL GROUP BY 1`, P);
+  const attT = Object.fromEntries(att.map(r => [r.uid, r.t]));
+  const cats = [
+    { k: 'won', e: '🏆', t: 'Most leads closed (won)', who: 'Sales', w: top(await one(`SELECT COALESCE(assigned_to,created_by) uid, COUNT(*)::int v FROM leads WHERE stage='Closed Won' AND ${D('COALESCE(updated_at,created_at)')} GROUP BY 1`, P), n('lead')) },
+    { k: 'collected', e: '💰', t: 'Most money collected', who: 'Everyone', w: top(Object.entries(col).map(([nm, v]) => ({ nm, v })), money) },
+    { k: 'sales', e: '🧾', t: 'Highest sales (invoices)', who: 'Sales & Admin', w: top(await one(`SELECT created_by uid, SUM(total)::float v FROM bl_docs WHERE type='invoice' AND status NOT IN ('Draft','Cancelled') AND doc_date BETWEEN $1 AND $2 GROUP BY 1`, P), money) },
+    { k: 'services', e: '🔧', t: 'Most services done', who: 'Service engineers', w: top(await one(`SELECT technician_id uid, COUNT(*)::int v FROM services WHERE technician_id IS NOT NULL AND status IN ('Resolved','Awaiting Payment') AND ${D('COALESCE(work_done_on,resolved_on)')} GROUP BY 1`, P), n('job')) },
+    { k: 'leads', e: '🎯', t: 'Most leads added', who: 'Sales', w: top(await one(`SELECT created_by uid, COUNT(*)::int v FROM leads WHERE ${D('created_at')} GROUP BY 1`, P), n('lead')) },
+    { k: 'quotes', e: '📝', t: 'Most quotations', who: 'Sales & Admin', w: top(await one(`SELECT created_by uid, COUNT(*)::int v FROM bl_docs WHERE type='quotation' AND status NOT IN ('Draft','Cancelled') AND doc_date BETWEEN $1 AND $2 GROUP BY 1`, P), n('quotation')) },
+    { k: 'calls', e: '📞', t: 'Most calls', who: 'Sales', w: top(await one(`SELECT user_id uid, COUNT(*)::int v FROM calls WHERE ${D('started_at')} GROUP BY 1`, P), n('call')) },
+    { k: 'follow', e: '💬', t: 'Most lead follow-ups', who: 'Sales & Admin', w: top(await one(`SELECT by_name nm, COUNT(*)::int v FROM lead_activity WHERE ${D('created_at')} GROUP BY 1`, P), n('follow-up')) },
+    { k: 'visits', e: '📍', t: 'Most site visits', who: 'Field', w: top(await one(`SELECT user_id uid, COUNT(*)::int v FROM fv_visits WHERE day BETWEEN $1 AND $2 GROUP BY 1`, P), n('visit')) },
+    { k: 'att', e: '⏰', t: single ? 'Early birds (first to check in)' : 'Best attendance (days present)', who: 'Everyone', w: top(att, single ? () => '' : n('day')).map(x => single ? { ...x, label: 'in at ' + (attT[x.id] || '') } : x) },
+  ].filter(c => c.w.length);
+  return cats;
+}
+const AW_MED = ['platinum', 'gold', 'silver'];
+app.get('/api/awards', wrap(async (req, res) => {
+  const today = await todayIST(), y = new Date(Date.UTC(+today.slice(0, 4), +today.slice(5, 7) - 1, +today.slice(8, 10) - 1)).toISOString().slice(0, 10);
+  const per = ['yesterday', 'month', 'lastmonth'].includes(req.query.period) ? req.query.period : 'yesterday';
+  const lm0 = new Date(Date.UTC(+today.slice(0, 4), +today.slice(5, 7) - 2, 1)).toISOString().slice(0, 10), lm1 = new Date(Date.UTC(+today.slice(0, 4), +today.slice(5, 7) - 1, 0)).toISOString().slice(0, 10);
+  const [from, to] = per === 'month' ? [today.slice(0, 8) + '01', today] : per === 'lastmonth' ? [lm0, lm1] : [y, y];
+  let first = false; if (req.query.mark) { const k = `awards:${req.user.id}`, seen = ((await q('SELECT v FROM settings WHERE k=$1', [k])).rows[0] || {}).v; first = seen !== today; if (first) await q(`INSERT INTO settings(k,v) VALUES($1,$2) ON CONFLICT (k) DO UPDATE SET v=$2`, [k, today]); }
+  const cats = await awardsFor(from, to);
+  const mine = []; cats.forEach(c => c.w.forEach((w, i) => { if (w.id === req.user.id) mine.push({ cat: c.t, e: c.e, medal: AW_MED[i], label: w.label }); }));
+  res.set('Cache-Control', 'no-store').json({ period: per, from, to, today, first, month_start: today.slice(8) === '01', cats, mine });
+}));
+app.get('/api/birthdays/today', wrap(async (req, res) => res.set('Cache-Control', 'no-store').json(await bdayToday(await todayIST()))));
 app.get('/api/greeting', wrap(async (req, res) => {
   const today = await todayIST(), uid = req.user.id;
   const now = (await q(`SELECT EXTRACT(HOUR FROM now() AT TIME ZONE '${TZ}')::int h, to_char((now() AT TIME ZONE '${TZ}')::date+1,'YYYY-MM-DD') tm`)).rows[0];
@@ -2588,8 +2790,9 @@ app.get('/api/greeting', wrap(async (req, res) => {
     if (req.user.role === 'Technician') mine = (await q(`SELECT COUNT(*)::int n FROM services WHERE (technician_id=$1 OR helper_id=$1) AND status NOT IN ('Resolved','Cancelled')`, [uid])).rows[0].n + ' open job(s) for you';
     else if (req.user.role !== 'Staff') { const d = (await q(`SELECT COUNT(*)::int n FROM todos WHERE COALESCE(for_user,created_by)=$1 AND NOT done AND to_char(due_at AT TIME ZONE '${TZ}','YYYY-MM-DD')=$2`, [uid, today])).rows[0]; mine = d.n ? `${d.n} reminder(s) due today` : null; }
   } catch (x) { mine = null; }
+  const bd = await bdayToday(today).catch(() => []);
   res.set('Cache-Control', 'no-store').json({ first, today, hello: hi, hello_emoji: he, name: (u.name || req.user.name || '').split(' ')[0],
-    days, tomorrow, next, anniversary: yrs, thought: { emoji: e, text: t }, mine });
+    days, tomorrow, next, anniversary: yrs, thought: { emoji: e, text: t }, mine, my_birthday: bd.some(x => x.id === uid), birthdays: bd.filter(x => x.id !== uid) });
 }));
 // Morning wishes on the day itself, and an evening heads-up the day before an office holiday
 async function holidayDue() {
@@ -2599,6 +2802,10 @@ async function holidayDue() {
     const everyone = async () => (await q('SELECT id FROM users WHERE active')).rows.map(r => r.id);
     if (t.h >= 8) for (const h of (await q(`SELECT ${HCOLS} FROM holidays WHERE day=$1`, [t.d])).rows)
       if (await once(`holnote:${t.d}:${h.id}`)) await notifyLink(await everyone(), `${h.emoji || '🎉'} ${h.is_holiday ? 'Holiday today' : 'Today'} · ${h.name}`, h.greeting || `Wishing you a wonderful ${h.name}!`, 'greet');
+    if (t.h >= 8) for (const b of await bdayToday(t.d)) if (await once(`bday:${t.d}:${b.id}`)) {
+      await notifyLink([b.id], `🎂 Happy birthday, ${b.name.split(' ')[0]}!`, 'Wishing you a wonderful year ahead — from all of us!', 'greet');
+      await notifyLink((await everyone()).filter(id => id !== b.id), `🎂 Today is ${b.name}'s birthday`, `Send ${b.name.split(' ')[0]} your wishes!`, 'greet');
+    }
     if (t.h >= 17) for (const h of (await q(`SELECT ${HCOLS} FROM holidays WHERE day=$1 AND is_holiday`, [t.tm])).rows)
       if (await once(`holeve:${t.tm}:${h.id}`)) await notifyLink(await everyone(), `📅 Tomorrow is a holiday · ${h.name}`, `The office is closed tomorrow (${new Date(t.tm + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'short' })}) for ${h.name}. Enjoy! ${h.emoji || ''}`, 'greet');
   } catch (e) { console.error('holiday notify', e.message); }
@@ -2618,6 +2825,8 @@ async function initProjects() {
     due_date DATE, done BOOLEAN DEFAULT false, done_by TEXT, done_at TIMESTAMPTZ, created_by INT, created_at TIMESTAMPTZ DEFAULT now());
   CREATE INDEX IF NOT EXISTS idx_ptask ON project_tasks(project_id);
   ALTER TABLE chats ADD COLUMN IF NOT EXISTS project_id INT UNIQUE;
+  ALTER TABLE projects ADD COLUMN IF NOT EXISTS service_id INT UNIQUE;
+  ALTER TABLE projects ADD COLUMN IF NOT EXISTS visit_id INT UNIQUE;
   ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS fname TEXT;
   ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS fsize INT;`);
 }
@@ -2646,6 +2855,40 @@ async function makeProject(u, d, team) {
   return { ...p, chat_id: c.id, team: act };
 }
 const projNote = (ids, title, body, pid) => notifyLink(ids, title, body, 'project:' + pid);
+// photos go into the project chat so the team sees everything that was collected
+const projPhotos = async (chatId, u, rows, label) => { for (const ph of rows) if (ph.data) await q(`INSERT INTO chat_messages(chat_id,user_id,user_name,kind,body,mime,data) VALUES($1,$2,$3,'image',$4,$5,$6)`, [chatId, u.id, u.name, label || null, ph.mime || 'image/jpeg', ph.data]); };
+// service ticket → project (customer, address, location, work details, team and photos come along)
+app.post('/api/services/:id/project', need('projects'), wrap(async (req, res) => {
+  const s = await mine(req, res); if (!s) return;
+  const ex = (await q('SELECT id FROM projects WHERE service_id=$1', [s.id])).rows[0]; if (ex) return res.json({ id: ex.id, existed: true });
+  const c = s.customer_id ? (await q('SELECT * FROM customers WHERE id=$1', [s.customer_id])).rows[0] || {} : {};
+  const name = `${(c.company || c.name || 'Customer')} · #${s.ticket_no}`.slice(0, 100);
+  const notes = [`From service ticket #${s.ticket_no}`, s.service_type && 'Type: ' + s.service_type, s.product && 'Product: ' + s.product, s.request_details && 'Request: ' + s.request_details, s.completion_note && 'Work note: ' + s.completion_note].filter(Boolean).join('\n');
+  const p = await makeProject(req.user, { name, company: c.company, contact: c.name, phone: c.phone, email: c.email, address: c.address || s.location, lat: c.lat, lng: c.lng, map_url: c.map_url, brand_id: s.brand_id, value: +s.charges_applied || 0, notes, source: 'Service' }, [s.technician_id, s.helper_id, s.created_by]);
+  await q('UPDATE projects SET service_id=$2 WHERE id=$1', [p.id, s.id]);
+  await sysMsg(p.chat_id, `📁 ${req.user.name} made this project from service ticket #${s.ticket_no}${s.request_details ? ' — ' + String(s.request_details).slice(0, 200) : ''}`);
+  await projPhotos(p.chat_id, req.user, (await q('SELECT mime, data, caption FROM service_photos WHERE service_id=$1 ORDER BY id LIMIT 20', [s.id])).rows, 'Photo from ticket #' + s.ticket_no);
+  await log(s.id, req.user.name, `📁 Project made from this ticket → ${name}`);
+  await projNote(p.team.filter(x => x !== req.user.id), '📁 New project', `${req.user.name} made a project from ticket #${s.ticket_no}`, p.id);
+  res.json({ id: p.id });
+}));
+// site visit (field visit) → project: customer / lead details, visit notes, outcome and visit photos
+app.post('/api/fv/:id/project', need('projects'), wrap(async (req, res) => {
+  const v = (await q('SELECT * FROM fv_visits WHERE id=$1', [+req.params.id])).rows[0]; if (!v) return res.status(404).json({ error: 'Visit not found' });
+  if (!fvSees(req.user, v.user_id)) return res.status(403).json({ error: 'Not allowed' });
+  const ex = (await q('SELECT id FROM projects WHERE visit_id=$1 OR ($2::int IS NOT NULL AND lead_id=$2)', [v.id, v.lead_id])).rows[0]; if (ex) return res.json({ id: ex.id, existed: true });
+  const c = v.customer_id ? (await q('SELECT * FROM customers WHERE id=$1', [v.customer_id])).rows[0] || {} : {}, l = v.lead_id ? (await q('SELECT * FROM leads WHERE id=$1', [v.lead_id])).rows[0] || {} : {};
+  const name = (v.cust_company || v.cust_name || c.company || c.name || l.company || l.name || 'Site visit').slice(0, 100);
+  const notes = [`From site visit on ${String(v.day instanceof Date ? v.day.toISOString() : v.day).slice(0, 10)} by ${v.user_name || ''}`, v.purpose && 'Purpose: ' + v.purpose, v.outcome && 'Outcome: ' + v.outcome, v.notes && 'Notes: ' + v.notes].filter(Boolean).join('\n');
+  const p = await makeProject(req.user, { lead_id: l.id && !(await q('SELECT 1 FROM projects WHERE lead_id=$1', [l.id])).rows.length ? l.id : null, name, company: v.cust_company || c.company || l.company, contact: v.cust_name || c.name || l.name, phone: v.cust_phone || c.phone || l.phone, email: c.email || l.email,
+    address: v.cust_address || c.address || l.address, lat: v.in_lat, lng: v.in_lng, brand_id: v.brand_id || l.brand_id || c.brand_id, value: +l.value || 0, notes, source: 'Site visit', interest: l.interest }, [v.user_id, l.assigned_to]);
+  await q('UPDATE projects SET visit_id=$2 WHERE id=$1', [p.id, v.id]);
+  await sysMsg(p.chat_id, `📁 ${req.user.name} made this project from ${v.user_name || 'a'} site visit${v.purpose ? ' — ' + v.purpose : ''}`);
+  await projPhotos(p.chat_id, req.user, (await q(`SELECT mime, data FROM fv_media WHERE visit_id=$1 AND COALESCE(kind,'photo')='photo' ORDER BY id LIMIT 20`, [v.id])).rows, 'Site visit photo');
+  if (l.id) await leadLog(l.id, req.user.name, '📁 Project made from a site visit').catch(() => {});
+  await projNote(p.team.filter(x => x !== req.user.id), '📁 New project', `${req.user.name} made a project from a site visit (${name})`, p.id);
+  res.json({ id: p.id });
+}));
 
 app.get('/api/projects', need('projects'), wrap(async (req, res) => {
   const u = req.user, sup = isSuper(u);
@@ -4340,6 +4583,10 @@ app.get('/api/staff-report', wrap(async (req, res) => {
   const by = (rows, k = 'uid') => Object.fromEntries(rows.map(r => [r[k], r]));
   const leads = by(await one(`SELECT created_by uid, COUNT(*)::int n, COUNT(*) FILTER (WHERE stage='Closed Won')::int won FROM leads WHERE ${bw('created_at')}${bq('brand_id')} GROUP BY 1`, [from, to]));
   const acts = by(await one(`SELECT u.id uid, COUNT(*)::int n FROM lead_activity a JOIN users u ON u.name=a.by_name WHERE ${bw('a.created_at')} GROUP BY 1`, [from, to]));
+  const conv = by(await one(`SELECT COALESCE(l.assigned_to,l.created_by) uid, COUNT(*)::int n, COALESCE(SUM(l.value),0)::float val FROM leads l WHERE l.stage='Closed Won' AND ${bw('COALESCE(l.updated_at,l.created_at)')}${bq('l.brand_id')} GROUP BY 1`, [from, to]));
+  const owned = by(await one(`SELECT COALESCE(l.assigned_to,l.created_by) uid, COUNT(*)::int n FROM leads l WHERE ${bw('l.created_at')}${bq('l.brand_id')} GROUP BY 1`, [from, to]));
+  const wcn = by(await one(`SELECT created_by_id uid, COUNT(*)::int n FROM wc_cases WHERE ${bw('created_at')}${bq('brand_id')} GROUP BY 1`, [from, to]));
+  const wch = by(await one(`SELECT handler_id uid, COUNT(*)::int n, COUNT(*) FILTER (WHERE status IN ('Ready','Converted','Closed'))::int done FROM wc_cases WHERE handler_id IS NOT NULL AND ${bw('updated_at')}${bq('brand_id')} GROUP BY 1`, [from, to]));
   const docs = by(await one(`SELECT created_by uid, COUNT(*) FILTER (WHERE type='quotation')::int quotes, COALESCE(SUM(total) FILTER (WHERE type='quotation'),0)::float quote_amt,
     COUNT(*) FILTER (WHERE type='invoice')::int invoices, COALESCE(SUM(total) FILTER (WHERE type='invoice'),0)::float invoice_amt FROM bl_docs WHERE status NOT IN ('Draft','Cancelled') AND doc_date BETWEEN $1 AND $2${bq('brand_id')} GROUP BY 1`, [from, to]));
   const calls = by(await one(`SELECT user_id uid, COUNT(*)::int n, COALESCE(SUM(duration),0)::int secs, COUNT(*) FILTER (WHERE status='accepted')::int leads FROM calls WHERE ${bw('started_at')}${bq('brand_id')} GROUP BY 1`, [from, to]));
@@ -4357,13 +4604,14 @@ app.get('/api/staff-report', wrap(async (req, res) => {
     if (f.visits && req.query.km !== '0') { const ds = (await q(`SELECT DISTINCT to_char(day,'YYYY-MM-DD') d FROM fv_visits WHERE user_id=$1 AND day BETWEEN $2 AND $3 ORDER BY 1 LIMIT 62`, [u.id, from, to])).rows;
       for (const d of ds) { try { const x = await fvDay(u.id, d.d); km += x.km; petrol += x.petrol; fares += x.fares; } catch (e) {} } }
     const L = leads[u.id] || {}, D = docs[u.id] || {}, C = calls[u.id] || {}, S = svc[u.id] || {}, A = att[u.id] || {};
-    rows.push({ id: u.id, name: u.name, role: u.role, leads: L.n || 0, won: L.won || 0, followups: (acts[u.id] || {}).n || 0, quotes: D.quotes || 0, quote_amt: D.quote_amt || 0, invoices: D.invoices || 0, invoice_amt: D.invoice_amt || 0,
+    const CV = conv[u.id] || {}, OW = (owned[u.id] || {}).n || 0;
+    rows.push({ id: u.id, name: u.name, role: u.role, converted: CV.n || 0, converted_value: Math.round(CV.val || 0), conv_rate: OW ? Math.round((CV.n || 0) / OW * 100) : 0, wc_new: (wcn[u.id] || {}).n || 0, wc_handled: (wch[u.id] || {}).n || 0, wc_done: (wch[u.id] || {}).done || 0, leads: L.n || 0, won: L.won || 0, followups: (acts[u.id] || {}).n || 0, quotes: D.quotes || 0, quote_amt: D.quote_amt || 0, invoices: D.invoices || 0, invoice_amt: D.invoice_amt || 0,
       calls: C.n || 0, call_min: Math.round((C.secs || 0) / 60), services_done: S.done || 0, services_open: S.open || 0, services_new: (svcNew[u.id] || {}).n || 0,
       visits: f.visits || 0, field_days: f.days || 0, collected: Math.round((col[u.name] || {}).amt || 0), cash: Math.round((col[u.name] || {}).cash || 0), km: Math.round(km * 10) / 10, petrol: Math.round(petrol), fares: Math.round(fares), travel: Math.round(petrol + fares), present: A.present || 0, late: A.late || 0, absent: (A.absent || 0) + (A.leave || 0), leave: A.leave || 0, half: A.half || 0 });
   }
-  const T = k => rows.reduce((t, r) => t + (Number(r[k]) || 0), 0), sc = r => r.leads + r.followups + r.quotes + r.invoices + r.calls + r.services_done + r.services_new + r.visits + r.present + (r.collected ? 1 : 0);
+  const T = k => rows.reduce((t, r) => t + (Number(r[k]) || 0), 0), sc = r => r.converted * 3 + r.wc_new + r.wc_handled + r.leads + r.followups + r.quotes + r.invoices + r.calls + r.services_done + r.services_new + r.visits + r.present + (r.collected ? 1 : 0);
   rows.sort((a, b) => sc(b) - sc(a));
-  res.json({ from, to, rows, totals: Object.fromEntries(['leads', 'won', 'followups', 'quotes', 'quote_amt', 'invoices', 'invoice_amt', 'calls', 'call_min', 'services_done', 'services_open', 'services_new', 'visits', 'km', 'petrol', 'fares', 'travel', 'present', 'late', 'absent', 'collected', 'cash'].map(k => [k, Math.round(T(k) * 10) / 10])) });
+  res.json({ from, to, rows, totals: Object.fromEntries(['converted', 'converted_value', 'wc_new', 'wc_handled', 'wc_done', 'leads', 'won', 'followups', 'quotes', 'quote_amt', 'invoices', 'invoice_amt', 'calls', 'call_min', 'services_done', 'services_open', 'services_new', 'visits', 'km', 'petrol', 'fares', 'travel', 'present', 'late', 'absent', 'collected', 'cash'].map(k => [k, Math.round(T(k) * 10) / 10])) });
 }));
 app.get('/api/staff-report/:id/detail', wrap(async (req, res) => {   // one person: summary + lists (bills, services, money collected, attendance, field days)
   if (!(isBoss(req.user) || can(req.user, 'dashboard') || can(req.user, 'att_team') || +req.params.id === req.user.id)) return res.status(403).json({ error: 'Not allowed' });
@@ -4434,7 +4682,7 @@ async function initBL() {
   await q(`
   CREATE TABLE IF NOT EXISTS bl_brand (brand_id INT PRIMARY KEY, legal_name TEXT, gstin TEXT, state TEXT, address TEXT, phone TEXT, email TEXT, website TEXT,
     bank_name TEXT, bank_account TEXT, bank_ifsc TEXT, bank_branch TEXT, upi TEXT, terms TEXT, notes TEXT, color TEXT DEFAULT '#1f6f5c', template TEXT DEFAULT 'modern',
-    default_tax NUMERIC(5,2) DEFAULT 18, round_off BOOLEAN DEFAULT true, prefixes JSONB DEFAULT '{}', next_no JSONB DEFAULT '{}', logo BYTEA, logo_mime TEXT, sign_name TEXT, updated_at TIMESTAMPTZ DEFAULT now());
+    default_tax NUMERIC(5,2) DEFAULT 18, round_off BOOLEAN DEFAULT false, prefixes JSONB DEFAULT '{}', next_no JSONB DEFAULT '{}', logo BYTEA, logo_mime TEXT, sign_name TEXT, updated_at TIMESTAMPTZ DEFAULT now());
   CREATE TABLE IF NOT EXISTS bl_products (id SERIAL PRIMARY KEY, name TEXT NOT NULL, sku TEXT, hsn TEXT, unit TEXT DEFAULT 'Nos', kind TEXT DEFAULT 'product', price NUMERIC(14,2) DEFAULT 0,
     price_incl BOOLEAN DEFAULT false, purchase_price NUMERIC(14,2) DEFAULT 0, tax NUMERIC(5,2) DEFAULT 18, category TEXT, description TEXT, stock NUMERIC(14,3) DEFAULT 0,
     low_stock NUMERIC(14,3) DEFAULT 0, active BOOLEAN DEFAULT true, created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now());
@@ -4474,6 +4722,10 @@ async function initBL() {
   ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS bill_kind TEXT DEFAULT 'regular';
   ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS bank JSONB;
   ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS show_seal BOOLEAN DEFAULT true;`);
+  if (!(await q(`SELECT 1 FROM settings WHERE k='ro_off_v1'`)).rows.length) {   // V52: round off starts switched off for every brand
+    await q(`ALTER TABLE bl_brand ALTER COLUMN round_off SET DEFAULT false`).catch(() => {}); await q(`UPDATE bl_brand SET round_off=false`).catch(() => {});
+    await q(`INSERT INTO settings(k,v) VALUES('ro_off_v1','1') ON CONFLICT (k) DO NOTHING`);
+  }
   if (!(await q(`SELECT 1 FROM settings WHERE k='bl_perm_v1'`)).rows.length) {   // whoever had billing also gets purchases once
     await q(`UPDATE users SET permissions = (SELECT ARRAY(SELECT DISTINCT unnest(permissions || ARRAY['purchases']))) WHERE 'billing'=ANY(permissions)`);
     await q(`INSERT INTO settings(k,v) VALUES('bl_perm_v1','1') ON CONFLICT (k) DO NOTHING`);
@@ -4483,7 +4735,7 @@ async function initBL() {
 // ---------- brand billing profile ----------
 const blBrand = async id => {
   const b = (await q(`SELECT br.id, br.name, p.legal_name, p.gstin, p.state, p.address, p.phone, p.email, p.website, p.bank_name, p.bank_account, p.bank_ifsc, p.bank_branch, p.upi, p.terms, p.notes,
-    COALESCE(p.color,'#1f6f5c') color, COALESCE(p.template,'modern') template, COALESCE(p.default_tax,18) default_tax, COALESCE(p.round_off,true) round_off, COALESCE(p.prefixes,'{}') prefixes, COALESCE(p.next_no,'{}') next_no,
+    COALESCE(p.color,'#1f6f5c') color, COALESCE(p.template,'modern') template, COALESCE(p.default_tax,18) default_tax, COALESCE(p.round_off,false) round_off, COALESCE(p.prefixes,'{}') prefixes, COALESCE(p.next_no,'{}') next_no,
     p.logo IS NOT NULL has_logo, p.seal IS NOT NULL has_seal, p.sign IS NOT NULL has_sign, COALESCE(p.banks,'[]') banks, p.sign_name, extract(epoch from p.updated_at)::bigint v FROM brands br LEFT JOIN bl_brand p ON p.brand_id=br.id WHERE br.id=$1`, [id])).rows[0];
   if (b) { b.default_tax = Number(b.default_tax); b.prefix = t => (b.prefixes || {})[t] ?? BL_TYPES[t].p;
     if (!Array.isArray(b.banks)) b.banks = [];
@@ -4516,7 +4768,7 @@ app.put('/api/bl/brand/:id', superOnly, wrap(async (req, res) => {
   await q(`UPDATE bl_brand SET legal_name=$2, gstin=$3, state=$4, address=$5, phone=$6, email=$7, website=$8, bank_name=$9, bank_account=$10, bank_ifsc=$11, bank_branch=$12, upi=$13, terms=$14, notes=$15,
     color=$16, template=$17, default_tax=$18, round_off=$19, prefixes=$20, next_no=$21, sign_name=$22, updated_at=now() WHERE brand_id=$1`,
   [id, txt('legal_name'), gst || null, st, txt('address'), txt('phone'), txt('email'), txt('website'), txt('bank_name'), txt('bank_account'), (txt('bank_ifsc') || '').toUpperCase() || null, txt('bank_branch'), txt('upi'), txt('terms'), txt('notes'),
-    /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#1f6f5c', ['modern', 'classic', 'thermal'].includes(b.template) ? b.template : 'modern', BL_TAXES.includes(+b.default_tax) ? +b.default_tax : 18, b.round_off !== false, pre, nxt, txt('sign_name')]);
+    /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#1f6f5c', ['modern', 'classic', 'thermal'].includes(b.template) ? b.template : 'modern', BL_TAXES.includes(+b.default_tax) ? +b.default_tax : 18, b.round_off === true, pre, nxt, txt('sign_name')]);
   if (Array.isArray(b.banks)) {   // several bank accounts; the first is the default and is also kept in the old single-bank columns
     const bk = blBankIn(b.banks);
     const f = bk[0] || {};
@@ -5488,6 +5740,7 @@ async function initV29() {
   CREATE TABLE IF NOT EXISTS call_devices (id SERIAL PRIMARY KEY, user_id INT NOT NULL, token_hash TEXT UNIQUE NOT NULL, name TEXT, sim_label TEXT, sim_slot INT, active BOOLEAN DEFAULT true, last_seen TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now());
   CREATE TABLE IF NOT EXISTS calls (id SERIAL PRIMARY KEY, user_id INT NOT NULL, user_name TEXT, brand_id INT, device_id INT, phone TEXT NOT NULL, contact TEXT, direction TEXT, duration INT DEFAULT 0, sim_label TEXT,
     started_at TIMESTAMPTZ NOT NULL, status TEXT DEFAULT 'pending', lead_id INT, decided_by TEXT, decided_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now(), UNIQUE(user_id, phone, started_at));
+  ALTER TABLE calls ADD COLUMN IF NOT EXISTS ignore_reason TEXT; ALTER TABLE calls ADD COLUMN IF NOT EXISTS ignore_by TEXT; ALTER TABLE calls ADD COLUMN IF NOT EXISTS ignore_note TEXT;
   CREATE INDEX IF NOT EXISTS idx_calls_st ON calls(status, started_at DESC);
   CREATE TABLE IF NOT EXISTS user_mail (user_id INT PRIMARY KEY, email TEXT NOT NULL, from_name TEXT, signature TEXT, smtp_host TEXT, smtp_port INT, imap_host TEXT, imap_port INT, pass_enc TEXT NOT NULL, sent_folder TEXT, ok_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now());
   CREATE TABLE IF NOT EXISTS mail_log (id SERIAL PRIMARY KEY, user_id INT, user_name TEXT, from_email TEXT, to_email TEXT, cc TEXT, subject TEXT, body TEXT, lead_id INT, customer_id INT, doc_id INT, service_id INT, created_at TIMESTAMPTZ DEFAULT now());
@@ -5637,7 +5890,7 @@ app.post('/api/calls/device/sync', wrap(async (req, res) => {    // calls from t
   res.json({ ok: true, added, on_lead: onLead, skipped, min_sec: cfg.min_sec });
 }));
 app.get('/api/calls', need('calls'), wrap(async (req, res) => {
-  const p = [], st = ['pending', 'accepted', 'ignored', 'existing'].includes(req.query.status) ? req.query.status : 'pending';
+  const p = [], st = ['pending', 'accepted', 'ignored', 'existing', 'ignore_req'].includes(req.query.status) ? req.query.status : 'pending';
   let sc = callSee(req.user, p); if (+req.query.user) { p.push(+req.query.user); sc += ` AND c.user_id=$${p.length}`; } if (brQ(req)) sc += ` AND c.brand_id=${brQ(req)}`;
   const p2 = p.slice(), sc2 = sc; p.push(st);
   const items = (await q(`SELECT c.*, l.name lead_name FROM calls c LEFT JOIN leads l ON l.id=c.lead_id WHERE ${sc} AND c.status=$${p.length} ORDER BY c.started_at DESC LIMIT 300`, p)).rows;
@@ -5659,20 +5912,52 @@ app.post('/api/calls/:id/accept', need('calls'), wrap(async (req, res) => {
   if (c.user_id !== req.user.id && !ex) notify([c.user_id], 'Call added to leads', `${o.name} (${c.phone})`, null).catch(() => {});
   res.json({ ok: true, lead_id: id, existing: !!ex });
 }));
+// an unknown number can't simply be ignored: the reason goes to the Super Admin, who approves (→ ignored) or sends it back (→ waiting)
 app.post('/api/calls/:id/ignore', need('calls'), wrap(async (req, res) => {
-  const c = await callGet(req, res); if (!c) return;
-  await q(`UPDATE calls SET status=$2, decided_by=$3, decided_at=now() WHERE id=$1`, [c.id, (req.body || {}).undo ? 'pending' : 'ignored', req.user.name]); res.json({ ok: true });
+  const c = await callGet(req, res); if (!c) return; const b = req.body || {};
+  if (b.undo) { if (c.status === 'ignored' && !isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can bring back an approved ignore' });
+    await q(`UPDATE calls SET status='pending', decided_by=$2, decided_at=now() WHERE id=$1`, [c.id, req.user.name]); return res.json({ ok: true }); }
+  if (c.status !== 'pending') return res.status(400).json({ error: 'This call is already ' + (c.status === 'ignore_req' ? 'waiting for approval' : c.status) });
+  const reason = String(b.reason || '').trim().slice(0, 300); if (reason.length < 3) return res.status(400).json({ error: 'Write why this number should be ignored' });
+  if (isSuper(req.user)) { await q(`UPDATE calls SET status='ignored', ignore_reason=$2, ignore_by=$3, decided_by=$3, decided_at=now() WHERE id=$1`, [c.id, reason, req.user.name]); return res.json({ ok: true, status: 'ignored' }); }
+  await q(`UPDATE calls SET status='ignore_req', ignore_reason=$2, ignore_by=$3, decided_at=now() WHERE id=$1`, [c.id, reason, req.user.name]);
+  const sups = (await q('SELECT id FROM users WHERE active AND role=$1', [SUPER])).rows.map(r => r.id);
+  await notifyLink(sups, '📞 Approve ignoring a call?', `${req.user.name} wants to ignore ${c.contact ? c.contact + ' · ' : ''}${c.phone} (${Math.round((c.duration || 0) / 60)} min call) — reason: ${reason}`, 'calls').catch(() => {});
+  res.json({ ok: true, status: 'ignore_req' });
+}));
+// call leads report: team totals + each person (date range, follows the top branch)
+app.get('/api/calls/report', need('calls'), wrap(async (req, res) => {
+  const today = await todayIST(), to = isDate(req.query.to) ? req.query.to : today, from = isDate(req.query.from) ? req.query.from : to.slice(0, 8) + '01';
+  const p = [from, to]; let sc = callSee(req.user, p); if (brQ(req)) sc += ` AND c.brand_id=${brQ(req)}`;
+  if (+req.query.user) { p.push(+req.query.user); sc += ` AND c.user_id=$${p.length}`; }
+  const W = `${sc} AND (c.started_at AT TIME ZONE '${TZ}')::date BETWEEN $1 AND $2`;
+  const agg = `COUNT(*)::int calls, COALESCE(SUM(c.duration),0)::int secs, COUNT(*) FILTER (WHERE c.direction='incoming')::int incoming, COUNT(*) FILTER (WHERE c.direction='outgoing')::int outgoing,
+    COUNT(*) FILTER (WHERE c.status='accepted')::int accepted, COUNT(*) FILTER (WHERE c.status='existing')::int existing, COUNT(*) FILTER (WHERE c.status='ignored')::int ignored,
+    COUNT(*) FILTER (WHERE c.status='ignore_req')::int ignore_req, COUNT(*) FILTER (WHERE c.status='pending')::int pending`;
+  const rows = (await q(`SELECT c.user_id id, MAX(c.user_name) name, ${agg} FROM calls c WHERE ${W} GROUP BY c.user_id ORDER BY calls DESC`, p)).rows;
+  const tot = (await q(`SELECT ${agg} FROM calls c WHERE ${W}`, p)).rows[0];
+  const days = (await q(`SELECT to_char((c.started_at AT TIME ZONE '${TZ}')::date,'YYYY-MM-DD') d, COUNT(*)::int calls, COUNT(*) FILTER (WHERE c.status='accepted')::int accepted FROM calls c WHERE ${W} GROUP BY 1 ORDER BY 1`, p)).rows;
+  const list = +req.query.user ? (await q(`SELECT c.id, c.phone, c.contact, c.direction, c.duration, c.status, c.started_at, c.ignore_reason, c.decided_by, l.name lead_name FROM calls c LEFT JOIN leads l ON l.id=c.lead_id WHERE ${W} ORDER BY c.started_at DESC LIMIT 1000`, p)).rows : undefined;
+  res.set('Cache-Control', 'no-store').json({ from, to, rows, totals: tot, days, list });
+}));
+app.post('/api/calls/:id/ignore-decide', need('calls'), wrap(async (req, res) => {
+  if (!isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can approve' });
+  const c = await callGet(req, res); if (!c) return; if (c.status !== 'ignore_req') return res.status(400).json({ error: 'Nothing waiting for approval' });
+  const yes = !!(req.body || {}).approve, note = String((req.body || {}).note || '').trim().slice(0, 300) || null;
+  await q(`UPDATE calls SET status=$2, decided_by=$3, decided_at=now(), ignore_note=$4 WHERE id=$1`, [c.id, yes ? 'ignored' : 'pending', req.user.name, note]);
+  if (c.user_id !== req.user.id) await notifyLink([c.user_id], yes ? '✅ Ignore approved' : '↩ Ignore not approved', yes ? `${c.phone} is ignored` : `${c.phone} — please add it to Leads${note ? ' · ' + note : ''}`, 'calls').catch(() => {});
+  res.json({ ok: true, status: yes ? 'ignored' : 'pending' });
 }));
 app.post('/api/calls/settings', wrap(async (req, res) => {
   if (!isSuper(req.user) && req.user.role !== 'Admin') return res.status(403).json({ error: 'Only the Super Admin or Admin can change this' });
   const b = req.body || {}, v = { min_sec: Math.max(10, Math.min(3600, Math.round((+b.min_min || 5) * 60))), incoming: b.incoming !== false, outgoing: b.outgoing !== false };
   await q(`INSERT INTO settings(k,v) VALUES('call_cfg',$1) ON CONFLICT (k) DO UPDATE SET v=excluded.v`, [JSON.stringify(v)]); res.json({ ok: true, cfg: v });
 }));
-app.delete('/api/calls/:id', need('calls'), delNeed, wrap(async (req, res) => {
+app.delete('/api/calls/:id', need('calls'), (req, res, next) => res.status(403).json({ error: 'Calls can’t be deleted — use Ignore (the Super Admin approves)' }), delNeed, wrap(async (req, res) => {
   const c = await callGet(req, res); if (!c) return;
   await q('DELETE FROM calls WHERE id=$1', [c.id]); res.json({ ok: true });
 }));
-app.post('/api/calls/delete', need('calls'), delNeed, wrap(async (req, res) => {    // many at once (e.g. all ignored)
+app.post('/api/calls/delete', need('calls'), (req, res, next) => res.status(403).json({ error: 'Calls can’t be deleted — use Ignore (the Super Admin approves)' }), delNeed, wrap(async (req, res) => {    // many at once (e.g. all ignored)
   const p = [], sc = callSee(req.user, p), b = req.body || {};
   if (Array.isArray(b.ids)) { p.push(b.ids.map(Number).filter(Boolean).slice(0, 1000)); const r = await q(`DELETE FROM calls c WHERE c.id=ANY($${p.length}::int[]) AND ${sc}`, p); return res.json({ ok: true, n: r.rowCount }); }
   if (['ignored', 'accepted', 'existing'].includes(b.status)) { p.push(b.status); const r = await q(`DELETE FROM calls c WHERE c.status=$${p.length} AND ${sc}`, p); return res.json({ ok: true, n: r.rowCount }); }
@@ -5918,7 +6203,7 @@ const coOfLogin = async username => {
   return coById(r ? r.company_id : 1);   // not in the index (older logins) → company #1
 };
 const INIT_CHAIN = () => [init, initGST, initChat, initProjects, initWA, initBL, initWC, initRoles, initFV, initV29, initV30, initV32, initV32b];
-const INIT_HASH = () => crypto.createHash('sha1').update(INIT_CHAIN().map(f => f.toString()).join('|')).digest('hex').slice(0, 16);   // changes only when the table design changes
+const INIT_HASH = () => crypto.createHash('sha1').update([...INIT_CHAIN(), initTodos, initExtra, initV2].map(f => f.toString()).join('|')).digest('hex').slice(0, 16);   // includes the steps init() calls, so a change there updates every company too   // changes only when the table design changes
 const runInit = async co => { await inCo(co, async () => { for (const f of INIT_CHAIN()) await f(); }); if (co.id && co.id !== 1) { await P('UPDATE platform.companies SET schema_v=$2 WHERE id=$1', [co.id, INIT_HASH()]); CO_CACHE.delete(co.id); } };
 const MIGRATING = new Map();
 const ensureCo = async co => {   // bring one company's tables up to date (once), e.g. on its first request after an update

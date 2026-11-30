@@ -567,6 +567,45 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 55 — Engineers by branch, ticket group chat, fix for new installs
+
+- **Service engineers follow the branch** chosen at the top: the assign list in tickets and the engineers board show only that branch's engineers (engineers with their home branch / "Salary paid by" set to it, or with no branch who work on its jobs).
+- **🎁 Special leave & permission given** (Attendance and Holidays → button): every leave / permission the company gave — reason, date, time, given by, and the list of people who got it. Super Admin can cancel it for one person or for all (they get a notification). The team leave list by branch no longer hides staff without a branch.
+- **💬 Ticket chat** on every service ticket — a group chat like the lead chat with the Super Admin, that branch's Admins and the engineer / helper on the ticket (and who created it). Messages, voice and photos. When the engineer changes, the chat members change too. Ticket chats also appear in Team chat (🔧) and follow the branch.
+
+- Fix: Version 54 could not start on a brand-new (empty) database — e.g. a new company signing up in the sale version — because a Call leads column was added before its table existed. Fixed and checked on an empty database. Existing CRMs were not affected.
+
+## Version 54 — Champions, birthdays, call approvals & report, lead follow-ups, Super Admin name
+
+- **🏆 Champions pop-up for everyone** (once a day, first open): yesterday's best — 💎 Platinum (1st), 🥇 Gold (2nd), 🥈 Silver (3rd) — for leads closed (won), money collected, sales (invoices), services done (engineers), leads added, quotations, calls, lead follow-ups, site visits and attendance (early birds / days present). Tabs for **This month** and **Last month**; on the 1st it shows last month's champions. "Congratulations" line when you are in it. Button **🏆 Champions** on the To-do page. Super Admin is not ranked.
+- **Birthdays**: Date of birth on the user form (Team). On the day everyone sees "🎂 Today is …'s birthday" (To-do page all day + greeting pop-up) with **💬 Wish** (opens a chat); the person gets "Happy birthday"; notifications at 8 AM.
+- **Call leads**: **Ignore** needs a reason → staff ignores wait for the **Super Admin to approve** (notification; ✓ Approve / ↩ Send back). New tab "Ignore — waiting approval". **No delete** for calls any more. **📊 Report**: totals (calls, talk time, added to leads, already leads, ignored, not done) + per-day chart + each person, **Details** per person with every call, Print.
+- **Staff report**: 🏆 **Highest leads converted** (top 3 with value), awards (best conversion %, most calls, collections, services, warranty, invoices), new **Converted** and **Warranty** columns.
+- **Leads — next follow-up** in the lead view (not in Edit): **Me / Someone else**, date and time, note → goes to that person's to-do with a reminder + notification; they can open the lead.
+- **Super Admin name** can be edited (Profile → ✎ Edit; also from Team).
+- Fix: database updates now reach every company in the sale version (some new columns were not being added for other companies).
+
+## Version 53 — Usernames & passwords for the Super Admin
+
+- **Team → 🔑 Usernames & passwords** (Super Admin only): everyone's username and password, search, tap to show, copy one login (with the CRM link) or copy all.
+- Passwords are kept as a locked copy (AES-256) the moment they are created, reset or changed by the person — readable only by the Super Admin.
+- Passwords from before this version were saved one-way and can never be read back: they show **"Not known"** with a **Reset** button that gives a new password you can see and share.
+- Tip: in Render keep **SESSION_SECRET** (or set **PW_VAULT_KEY**) unchanged — it is the key for the locked copies.
+
+## Version 52 — Exact bill amounts, "new" numbers, safe pop-ups, projects from tickets / visits, PF · ESI · PT · TDS
+
+- **Billing (quotations, invoices, all bills)**: amounts keep paise (e.g. ₹1,456.78). **Round off is now OFF by default** for every brand; tick "Round off total" on a bill (or in Billing settings) when you want it — the round-off line shows below the total only then.
+- **"New" numbers on the menu** (Super Admin / Admin), like WhatsApp's unread count: Leads, Services, Billing, Warranty & Service, Projects, Field Visits, Call leads (new since you last opened that screen, made by others) and Attendance (leave requests waiting). Opening the screen clears the number. Follows the branch at the top.
+- **Pop-ups don't close by mistake**: if you typed or chose something and tap outside, it asks "Close without saving?" (Keep editing / Yes, close). Nothing typed → closes as before. Bills keep their own Save / Draft / Discard question.
+- **Make a project** from a **Service ticket** (customer, address, work details, charges, engineers and ticket photos) and from a **Site visit** (customer / lead, purpose, outcome, notes and visit photos) — same as from a Lead. A second tap opens the same project.
+- **Payroll — statutory deductions**: per person PF (12% of basic up to ₹15,000, company 12%), ESI (0.75% / company 3.25%, only up to ₹21,000 salary), Professional Tax (Tamil Nadu half-year slabs, monthly share or Sept / March), TDS (estimate from salary — new / old regime — or a fixed monthly amount). Shown on slips (with the company share) and in a new Payroll column and total. **⚙ Deduction rates** (Super Admin) to change rates and PT slabs.
+- **New user / edit user**: "🏦 Salary bank account & deductions" — account holder, bank, account number, IFSC, UPI, PAN, UAN, ESI number (IFSC / PAN / account number checked). The slip shows "Pay to … A/c ••••1234".
+
+## Version 51 — Bulk WhatsApp gets its own menu page
+
+- **Bulk WhatsApp** is now a separate item in the menu (📣 icon, right after WhatsApp) for Super Admin, Admin and staff with the "Bulk WhatsApp" feature. The 📣 Bulk button on WhatsApp opens the same page.
+- New page design: green hero banner with "＋ New campaign", a round chart of all results (replied / read / delivered / sent), **quick picks** — Follow up open leads, Hot leads only, Offer to all customers, Paste a list — that open the wizard with people already chosen, totals, and campaign cards with filters (All / Sending / Done / Stopped).
+
 ## Version 50 — WhatsApp header fix
 
 - With a long branch name (e.g. "Rago Infotech numbers") the WhatsApp header buttons (＋ Chat, 📣 Bulk, ⚙ Setup) were pushed out of view. They now move under the title, and the long name is shortened with "…".
