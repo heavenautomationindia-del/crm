@@ -567,6 +567,12 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 59 — New items highlighted until opened, ticket chat above WhatsApp
+
+- Menu numbers (Leads, Services, Billing, Warranty & Service, Projects) no longer disappear just by opening the screen. Each new item is **highlighted in yellow with a red NEW tag** in the list, and the number **goes down by one** each time you open one of them.
+- The "🆕 N new" panel lists the unopened items; **✓ Mark all as seen** clears them all at once.
+- Service ticket: **💬 Ticket chat comes first**, then WhatsApp.
+
 ## Version 58 — Ticket chat inside the ticket, separate project button, phone fixes
 
 - Services: **💬 Ticket chat** now opens right inside the ticket (like the Leads chat) — no separate button. Works for office staff and engineers.
