@@ -567,6 +567,23 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 58 — Ticket chat inside the ticket, separate project button, phone fixes
+
+- Services: **💬 Ticket chat** now opens right inside the ticket (like the Leads chat) — no separate button. Works for office staff and engineers.
+- **📁 Make a project from this ticket** is now its own button at the bottom, next to Edit / Delete.
+- Phones: the **?** help button hides while you type or are in a chat, so tapping Send no longer opens help.
+- Staff report on phones: compact filter, totals in 2 columns, detail tables scroll sideways instead of being cut off.
+
+## Version 57 — Product prices with and without GST
+
+- Product box (Billing → product): **Selling price** and **Purchase price** each show the amount **with GST** (big), **without GST** + the GST amount, and how the price was saved ("Saved as with GST / without GST"). New **Margin** tile (selling − purchase, without GST, and % on cost).
+- Inventory list: purchase and sale price show both amounts with paise (e.g. ₹118.00 with GST · ₹100.00 without).
+- Product form: a live line under the price — "Customer pays ₹… with GST · ₹… without GST · GST 18% = ₹…" — that changes as you type or switch "Selling price includes GST".
+
+## Version 56 — See which items are new
+
+- When you tap a menu item that shows a red number (Leads, Services, Billing, Warranty & Service, Projects, Field visits, Call leads, Attendance), a **"🆕 N new in …"** panel lists exactly those items — name, details, who added it and when — since you last looked. Tap one to open it (it gets marked as seen); ✕ closes the panel.
+
 ## Version 55 — Engineers by branch, ticket group chat, fix for new installs
 
 - **Service engineers follow the branch** chosen at the top: the assign list in tickets and the engineers board show only that branch's engineers (engineers with their home branch / "Salary paid by" set to it, or with no branch who work on its jobs).

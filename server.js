@@ -257,12 +257,32 @@ async function newBadges(req) {
   NB_CACHE.set(ck, { at: Date.now(), v }); if (NB_CACHE.size > 2000) NB_CACHE.clear();
   return v;
 }
+// the new items behind a menu number (made by others since `since`)
+app.get('/api/new/:k', wrap(async (req, res) => {
+  if (!isBoss(req.user)) return res.json({ items: [] });
+  const k = req.params.k, since = isNaN(new Date(req.query.since)) ? null : new Date(req.query.since).toISOString(); if (!since) return res.json({ items: [] });
+  const br = brQ(req) || (req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : 0), B = c => br ? ` AND ${c}=${+br}` : '', P = [since, req.user.id];
+  const one = async sql => { try { return (await q(sql, P)).rows; } catch (e) { return []; } };
+  const SQL = {
+    leads: `SELECT l.id, l.name || COALESCE(' · ' || l.company,'') title, concat_ws(' · ', NULLIF(l.source,''), l.stage) sub, l.created_at at, u.name who FROM leads l LEFT JOIN users u ON u.id=l.created_by WHERE l.created_at>$1 AND COALESCE(l.created_by,0)<>$2${B('l.brand_id')} ORDER BY l.created_at DESC LIMIT 30`,
+    services: `SELECT s.id, '#' || s.ticket_no || ' · ' || COALESCE(c.company,c.name,'') title, concat_ws(' · ', NULLIF(s.service_type,''), s.status) sub, s.submitted_on at, u.name who FROM services s LEFT JOIN customers c ON c.id=s.customer_id LEFT JOIN users u ON u.id=s.created_by WHERE s.submitted_on>$1 AND COALESCE(s.created_by,0)<>$2${B('s.brand_id')} ORDER BY s.submitted_on DESC LIMIT 30`,
+    bill: `SELECT d.id, d.no || ' · ' || COALESCE(d.party->>'company',d.party->>'name','') title, initcap(replace(d.type,'_',' ')) || ' · ₹' || to_char(d.total,'FM99,99,99,990.00') sub, d.created_at at, u.name who FROM bl_docs d LEFT JOIN users u ON u.id=d.created_by WHERE d.created_at>$1 AND COALESCE(d.created_by,0)<>$2 AND d.status<>'Draft'${B('d.brand_id')} ORDER BY d.created_at DESC LIMIT 30`,
+    wc: `SELECT c.id, 'WS-' || c.id || ' · ' || COALESCE(c.item,'') title, c.status sub, c.created_at at, c.created_by who FROM wc_cases c WHERE c.created_at>$1 AND COALESCE(c.created_by_id,0)<>$2${B('c.brand_id')} ORDER BY c.created_at DESC LIMIT 30`,
+    proj: `SELECT p.id, p.name title, p.status sub, p.created_at at, u.name who FROM projects p LEFT JOIN users u ON u.id=p.created_by WHERE p.created_at>$1 AND COALESCE(p.created_by,0)<>$2${B('p.brand_id')} ORDER BY p.created_at DESC LIMIT 30`,
+    fv: `SELECT v.id, COALESCE(v.cust_company,v.cust_name,'Site visit') title, concat_ws(' · ', NULLIF(v.purpose,''), v.outcome) sub, v.in_at at, v.user_name who, v.user_id uid, to_char(v.day,'YYYY-MM-DD') day FROM fv_visits v WHERE v.in_at>$1 AND v.user_id<>$2${B('v.brand_id')} ORDER BY v.in_at DESC LIMIT 30`,
+    calls: `SELECT c.id, COALESCE(c.contact,c.phone) title, round(c.duration/60.0) || ' min · ' || COALESCE(c.direction,'') sub, c.started_at at, c.user_name who FROM calls c WHERE c.started_at>$1 AND c.user_id<>$2 AND c.status='pending'${B('c.brand_id')} ORDER BY c.started_at DESC LIMIT 30`,
+    att: `SELECT r.id, u.name || ' · ' || r.kind title, to_char(r.from_date,'DD Mon') || COALESCE(' – ' || to_char(r.to_date,'DD Mon'),'') || COALESCE(' · ' || r.reason,'') sub, r.created_at at, u.name who FROM leave_requests r JOIN users u ON u.id=r.user_id WHERE r.status='Pending' AND r.user_id<>$2 AND $1::timestamptz IS NOT NULL${br ? ' AND ' + brUserW(+br, 'u') : ''} ORDER BY r.created_at DESC LIMIT 30`
+  }[k];
+  res.set('Cache-Control', 'no-store').json({ k, items: SQL ? await one(SQL) : [] });
+}));
 app.post('/api/seen', wrap(async (req, res) => {
   const k = String((req.body || {}).k || ''); if (!NB_KEYS.includes(k)) return res.json({ ok: true });
   await q(`CREATE TABLE IF NOT EXISTS menu_seen (user_id INT NOT NULL, k TEXT NOT NULL, at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(user_id, k))`).catch(() => {});
+  const prev = ((await q('SELECT at FROM menu_seen WHERE user_id=$1 AND k=$2', [req.user.id, k])).rows[0] || {}).at || null;
   await q(`INSERT INTO menu_seen(user_id,k,at) VALUES($1,$2,now()) ON CONFLICT (user_id,k) DO UPDATE SET at=now()`, [req.user.id, k]);
+  res.locals.prev = prev;
   for (const key of NB_CACHE.keys()) if (key.startsWith(coId() + ':' + req.user.id + ':')) NB_CACHE.delete(key);
-  res.json({ ok: true });
+  res.json({ ok: true, prev: res.locals.prev });
 }));
 app.get('/api/pulse', wrap(async (req, res) => {
   const r = (await q('SELECT COALESCE(MAX(id),0)::int last, COUNT(*) FILTER (WHERE NOT read)::int unread FROM notifications WHERE user_id=$1', [req.user.id])).rows[0];
