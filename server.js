@@ -3725,6 +3725,9 @@ async function waIncoming(v) {
       [t.id, m.id, type, body, media, mime, fname, lat, lng, m.context && m.context.id || null, +m.timestamp || Date.now() / 1000])).rows[0];
     if (!ins) continue;
     await q('UPDATE wa_threads SET last_in_at=now(), last_at=now() WHERE id=$1', [t.id]);
+    await waInboxInit();
+    if ((t.status || 'open') === 'closed') await q(`UPDATE wa_threads SET status='open', closed_at=NULL WHERE id=$1`, [t.id]);
+    waAuto(n, t, m.id).catch(e => console.error('wa auto-reply', e.message));
     if (type === 'text' && /^\s*(stop|unsubscribe|stop all|optout|opt out)\s*[.!]?\s*$/i.test(body || '')) await q(`INSERT INTO wa_optout(phone,how) VALUES($1,'Replied STOP') ON CONFLICT (phone) DO NOTHING`, [waDigits(m.from)]);
     else if (type === 'text' && /^\s*(start|subscribe)\s*[.!]?\s*$/i.test(body || '')) await q('DELETE FROM wa_optout WHERE phone=$1', [waDigits(m.from)]);
     if (media) waFetchMedia(ins.id, media, n.token).catch(e => console.error('wa media', e.message));
@@ -3763,22 +3766,30 @@ app.get('/api/wa/status', waNeed, wrap(async (req, res) => {
   res.json({ connected: !!c.token || c.numbers.some(n => n.own_token), lines: mine.map(waPub), templates: !!c.waba_id || mine.some(n => n.waba_id) });
 }));
 app.get('/api/wa/threads', waNeed, wrap(async (req, res) => {
+  await waInboxInit();
   const keys = (await waMineR(req)).map(n => n.key);
   if (!keys.length) return res.set('Cache-Control', 'no-store').json({ unread: {}, items: [] });
   const p = [req.user.id, keys], w = [`t.line = ANY($2::text[])`];
   if (req.query.line && keys.includes(String(req.query.line))) { p.push(String(req.query.line)); w.push(`t.line=$${p.length}`); }
   if (req.query.q) { p.push('%' + String(req.query.q).slice(0, 60) + '%'); w.push(`(t.name ILIKE $${p.length} OR t.wa_phone ILIKE $${p.length} OR l.name ILIKE $${p.length} OR c.name ILIKE $${p.length} OR c.company ILIKE $${p.length} OR l.company ILIKE $${p.length})`); }
-  const rows = (await q(`SELECT t.*, l.name lead_name, l.company lead_company, l.stage lead_stage, c.name cust_name, c.company cust_company,
+  // tab counts (same number / search filters, before the tab and label filters)
+  const base = 'FROM wa_threads t LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN customers c ON c.id=t.customer_id WHERE ' + w.join(' AND ');
+  const tc = (await q(`SELECT COUNT(*) FILTER (WHERE ${WA_TAB.new})::int "new", COUNT(*) FILTER (WHERE ${WA_TAB.open})::int open, COUNT(*) FILTER (WHERE ${WA_TAB.mine})::int mine,
+    COUNT(*) FILTER (WHERE ${WA_TAB.unassigned})::int unassigned, COUNT(*) FILTER (WHERE ${WA_TAB.closed})::int closed ${base}`, p)).rows[0];
+  const tab = WA_TAB[req.query.tab] ? req.query.tab : null; if (tab) w.push(WA_TAB[tab]);
+  if (+req.query.label) { p.push(+req.query.label); w.push(`$${p.length} = ANY(COALESCE(t.labels,'{}'))`); }
+  const rows = (await q(`SELECT t.*, l.name lead_name, l.company lead_company, l.stage lead_stage, c.name cust_name, c.company cust_company, au.name assigned_name,
       (SELECT COUNT(*)::int FROM wa_messages m WHERE m.thread_id=t.id AND m.dir='in' AND m.id>COALESCE(r.last_read,0)) unread,
-      (SELECT row_to_json(x) FROM (SELECT dir, type, body, fname, template, status, created_at FROM wa_messages m WHERE m.thread_id=t.id ORDER BY m.id DESC LIMIT 1) x) last
-    FROM wa_threads t LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN customers c ON c.id=t.customer_id LEFT JOIN wa_reads r ON r.thread_id=t.id AND r.user_id=$1
+      (SELECT row_to_json(x) FROM (SELECT dir, type, body, fname, template, status, created_at FROM wa_messages m WHERE m.thread_id=t.id AND m.dir<>'note' ORDER BY m.id DESC LIMIT 1) x) last
+    FROM wa_threads t LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN customers c ON c.id=t.customer_id LEFT JOIN wa_reads r ON r.thread_id=t.id AND r.user_id=$1 LEFT JOIN users au ON au.id=t.assigned_to
     WHERE ${w.join(' AND ')} ORDER BY t.last_at DESC LIMIT 300`, p)).rows;
   const counts = (await q(`SELECT t.line, COUNT(*)::int n FROM wa_threads t JOIN wa_messages m ON m.thread_id=t.id AND m.dir='in' LEFT JOIN wa_reads r ON r.thread_id=t.id AND r.user_id=$1 WHERE m.id>COALESCE(r.last_read,0) AND t.line = ANY($2::text[]) GROUP BY t.line`, [req.user.id, keys])).rows;
   const un = {}; counts.forEach(x => { un[x.line] = x.n; });
-  res.set('Cache-Control', 'no-store').json({ unread: un, items: rows.map(t => ({ ...t, open: waOpen(t), title: t.lead_name || t.cust_name || t.name || '+' + t.wa_phone, preview: t.last ? (t.last.dir === 'out' ? 'You: ' : '') + waText(t.last) : '' })) });
+  res.set('Cache-Control', 'no-store').json({ unread: un, tabs: tc, items: rows.map(t => ({ ...t, open: waOpen(t), title: t.lead_name || t.cust_name || t.name || '+' + t.wa_phone, preview: t.last ? (t.last.dir === 'out' ? 'You: ' : '') + waText(t.last) : '' })) });
 }));
 const waThreadFor = async id => (await q(`SELECT t.*, l.name lead_name, l.company lead_company, l.stage lead_stage, c.name cust_name, c.company cust_company FROM wa_threads t LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN customers c ON c.id=t.customer_id WHERE t.id=$1`, [id])).rows[0];
 app.get('/api/wa/threads/:id', waNeed, wrap(async (req, res) => {
+  await waInboxInit();
   const g = await waTh(req, res); if (!g) return; const t = await waThreadFor(g.id), n = g.num;
   const after = +req.query.after || 0, before = +req.query.before || 0;
   const items = after ? (await q(`SELECT ${WA_MCOLS} FROM wa_messages WHERE thread_id=$1 AND id>$2 ORDER BY id`, [t.id, after])).rows
@@ -3827,6 +3838,25 @@ app.patch('/api/wa/threads/:id', waNeed, wrap(async (req, res) => {   // link to
   if (b.lead_id !== undefined) await q('UPDATE wa_threads SET lead_id=$2 WHERE id=$1', [t.id, +b.lead_id || null]);
   if (b.customer_id !== undefined) await q('UPDATE wa_threads SET customer_id=$2 WHERE id=$1', [t.id, +b.customer_id || null]);
   if (b.name !== undefined) await q('UPDATE wa_threads SET name=$2 WHERE id=$1', [t.id, String(b.name || '').trim().slice(0, 80) || null]);
+  await waInboxInit();
+  if (b.assigned_to !== undefined) {
+    const uid = +b.assigned_to || null; let un = null;
+    if (uid) { const u = (await q('SELECT id, name, role, brand_id, permissions, active FROM users WHERE id=$1', [uid])).rows[0]; if (!u || !u.active || !(isSuper(u) || can(u, 'whatsapp')) || !waSees(u, t.num)) return res.status(400).json({ error: 'This person cannot use this WhatsApp number' }); un = u.name; }
+    if (uid !== t.assigned_to) {
+      await q('UPDATE wa_threads SET assigned_to=$2 WHERE id=$1', [t.id, uid]);
+      await waSys(t.id, uid ? `Assigned to ${un} by ${req.user.name}` : `Unassigned by ${req.user.name}`, req.user);
+      if (uid && uid !== req.user.id) await notify([uid], '🟢 WhatsApp chat given to you', `${req.user.name} gave you the chat with ${t.name || '+' + t.wa_phone}`, null, 'wa:' + t.id);
+    }
+  }
+  if (b.status !== undefined) {
+    const st = b.status === 'closed' ? 'closed' : 'open';
+    if (st !== (t.status || 'open')) { await q(`UPDATE wa_threads SET status=$2, closed_at=CASE WHEN $2='closed' THEN now() END, closed_by=CASE WHEN $2='closed' THEN $3 END WHERE id=$1`, [t.id, st, req.user.name]);
+      await waSys(t.id, st === 'closed' ? `Chat closed by ${req.user.name}` : `Chat reopened by ${req.user.name}`, req.user); }
+  }
+  if (b.labels !== undefined) {
+    const ok = new Set((await q('SELECT id FROM wa_labels')).rows.map(r => r.id)), L = [...new Set((Array.isArray(b.labels) ? b.labels : []).map(Number).filter(x => ok.has(x)))];
+    await q('UPDATE wa_threads SET labels=$2 WHERE id=$1', [t.id, L]);
+  }
   res.json({ ok: true });
 }));
 // make a lead from a chat
@@ -3887,6 +3917,8 @@ app.post('/api/wa/threads/:id/send', waNeed, wrap(async (req, res) => {
     const ins = (await q(`INSERT INTO wa_messages(thread_id,dir,wa_id,type,body,mime,fname,data,status,category,template,sent_by,sent_by_name,reply_to) VALUES($1,'out',$2,$3,$4,$5,$6,$7,'sent',$8,$9,$10,$11,$12) RETURNING id`,
       [t.id, wid || null, row.type, row.body, row.mime, row.fname, row.data, row.category || (b.template ? null : 'service'), row.template, req.user.id, req.user.name, payload.context ? payload.context.message_id : null])).rows[0];
     await q('UPDATE wa_threads SET last_at=now() WHERE id=$1', [t.id]);
+    await waInboxInit();   // first reply: chat becomes the sender's; a closed chat opens again
+    await q(`UPDATE wa_threads SET assigned_to=COALESCE(assigned_to,$2), first_reply_at=COALESCE(first_reply_at,now()), status='open', closed_at=NULL WHERE id=$1`, [t.id, req.user.id]);
     if (t.lead_id) { await q(`UPDATE leads SET last_contact=now(), updated_at=now() WHERE id=$1`, [t.lead_id]).catch(() => {}); if (b.template) await q(`INSERT INTO lead_activity(lead_id,by_name,text) VALUES($1,$2,$3)`, [t.lead_id, req.user.name, `📋 WhatsApp template sent: ${row.template}`]).catch(() => {}); }
     res.json({ ok: true, id: ins.id });
   } catch (e) { res.status(400).json({ error: e.message, need_template: /24 hours/.test(e.message) }); }
@@ -4204,6 +4236,117 @@ app.delete('/api/wa/numbers/:id', superOnly, wrap(async (req, res) => {
   const n = (await q('SELECT COUNT(*)::int n FROM wa_threads WHERE line=$1', [old.key])).rows[0].n;
   if (n) return res.status(400).json({ error: `This number has ${n} chat${n > 1 ? 's' : ''} — switch it off instead, so the history stays` });
   await q('DELETE FROM wa_numbers WHERE id=$1', [old.id]); await waCfg(true); res.json({ ok: true });
+}));
+// ---------- 🟢 Team inbox: tabs, assign, close, labels, internal notes, quick replies, auto-replies, reports ----------
+const WA_TAB = {
+  new: `(COALESCE(t.status,'open')='open' AND t.assigned_to IS NULL AND NOT EXISTS (SELECT 1 FROM wa_messages mo WHERE mo.thread_id=t.id AND mo.dir='out' AND COALESCE(mo.sent_by_name,'')<>'Auto-reply'))`,
+  open: `COALESCE(t.status,'open')='open'`, mine: `(COALESCE(t.status,'open')='open' AND t.assigned_to=$1)`,
+  unassigned: `(COALESCE(t.status,'open')='open' AND t.assigned_to IS NULL)`, closed: `t.status='closed'` };
+async function waInboxInit() {
+  if (ACC_READY.has('wai' + coId())) return;
+  await q(`ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS assigned_to INT;
+    ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open';
+    ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS labels INT[] DEFAULT '{}';
+    ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+    ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS closed_by TEXT;
+    ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS first_reply_at TIMESTAMPTZ;
+    ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS welcome_at TIMESTAMPTZ;
+    ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS away_at TIMESTAMPTZ;
+    ALTER TABLE wa_numbers ADD COLUMN IF NOT EXISTS welcome TEXT;
+    ALTER TABLE wa_numbers ADD COLUMN IF NOT EXISTS away TEXT;
+    ALTER TABLE wa_numbers ADD COLUMN IF NOT EXISTS hours JSONB;
+    CREATE TABLE IF NOT EXISTS wa_labels (id SERIAL PRIMARY KEY, name TEXT NOT NULL, color TEXT DEFAULT '#e3aa2b', sort INT DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS wa_quick (id SERIAL PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, created_by TEXT, created_at TIMESTAMPTZ DEFAULT now());`);
+  if (!(await q('SELECT 1 FROM wa_labels LIMIT 1')).rows.length && !(await q(`SELECT 1 FROM settings WHERE k='wa_labels_seeded'`)).rows.length) {
+    for (const [nm, c] of [['Hot lead', '#d6322c'], ['Quotation sent', '#2f6fe4'], ['Paid', '#1f9255'], ['Complaint', '#e0761b'], ['Follow up', '#7c4dff']]) await q('INSERT INTO wa_labels(name,color) VALUES($1,$2)', [nm, c]);
+    await q(`INSERT INTO settings(k,v) VALUES('wa_labels_seeded','1') ON CONFLICT DO NOTHING`);
+  }
+  ACC_READY.add('wai' + coId());
+}
+const waMgr = u => isSuper(u) || u.role === 'Admin';
+// a line in the chat for the team only (assigned, closed…) — never sent to WhatsApp
+const waSys = (tid, text, u) => q(`INSERT INTO wa_messages(thread_id,dir,type,body,sent_by,sent_by_name,status) VALUES($1,'note','system',$2,$3,$4,'note')`, [tid, String(text).slice(0, 500), u ? u.id : null, u ? u.name : null]);
+app.post('/api/wa/threads/:id/note', waNeed, wrap(async (req, res) => {
+  await waInboxInit(); const t = await waTh(req, res); if (!t) return;
+  const text = String((req.body || {}).text || '').trim().slice(0, 2000); if (!text) return res.status(400).json({ error: 'Write the note' });
+  const r = (await q(`INSERT INTO wa_messages(thread_id,dir,type,body,sent_by,sent_by_name,status) VALUES($1,'note','note',$2,$3,$4,'note') RETURNING id`, [t.id, text, req.user.id, req.user.name])).rows[0];
+  // @name in a note tells that person
+  const tagged = (await q(`SELECT id, name FROM users WHERE active AND id<>$1`, [req.user.id])).rows.filter(u => text.toLowerCase().includes('@' + String(u.name).toLowerCase().split(' ')[0]));
+  if (tagged.length) await notify(tagged.map(u => u.id), `📝 ${req.user.name} tagged you in a WhatsApp note`, text.slice(0, 120), null, 'wa:' + t.id);
+  res.json({ ok: true, id: r.id });
+}));
+app.get('/api/wa/people', waNeed, wrap(async (req, res) => {
+  const n = (await waCfg()).by[String(req.query.line || '')]; if (!n || !waSees(req.user, n)) return res.json({ items: [] });
+  const rows = (await q(`SELECT id, name, role, brand_id, permissions FROM users WHERE active ORDER BY lower(name)`)).rows.filter(u => (isSuper(u) || can(u, 'whatsapp')) && waSees(u, n));
+  res.json({ items: rows.map(u => ({ id: u.id, name: u.name, role: u.role })) });
+}));
+// labels
+app.get('/api/wa/labels', waNeed, wrap(async (req, res) => { await waInboxInit(); res.json({ items: (await q('SELECT * FROM wa_labels ORDER BY sort, id')).rows, manage: waMgr(req.user) }); }));
+app.post('/api/wa/labels', waNeed, wrap(async (req, res) => {
+  if (!waMgr(req.user)) return res.status(403).json({ error: 'Only the Super Admin / admins can change labels' }); await waInboxInit();
+  const b = req.body || {}, name = String(b.name || '').trim().slice(0, 40), color = /^#[0-9a-f]{6}$/i.test(b.color || '') ? b.color : '#e3aa2b';
+  if (!name) return res.status(400).json({ error: 'Write the label name' });
+  if (+b.id) await q('UPDATE wa_labels SET name=$2, color=$3 WHERE id=$1', [+b.id, name, color]); else await q('INSERT INTO wa_labels(name,color) VALUES($1,$2)', [name, color]);
+  res.json({ ok: true });
+}));
+app.delete('/api/wa/labels/:id', waNeed, wrap(async (req, res) => {
+  if (!waMgr(req.user)) return res.status(403).json({ error: 'Not allowed' }); await waInboxInit();
+  await q('DELETE FROM wa_labels WHERE id=$1', [+req.params.id]); await q('UPDATE wa_threads SET labels=array_remove(labels,$1) WHERE $1=ANY(labels)', [+req.params.id]); res.json({ ok: true });
+}));
+// quick replies (type / in the reply box)
+app.get('/api/wa/quick', waNeed, wrap(async (req, res) => { await waInboxInit(); res.json({ items: (await q('SELECT * FROM wa_quick ORDER BY lower(title)')).rows, manage: waMgr(req.user) }); }));
+app.post('/api/wa/quick', waNeed, wrap(async (req, res) => {
+  if (!waMgr(req.user)) return res.status(403).json({ error: 'Only the Super Admin / admins can change quick replies' }); await waInboxInit();
+  const b = req.body || {}, title = String(b.title || '').trim().slice(0, 40), body = String(b.body || '').trim().slice(0, 2000);
+  if (!title || !body) return res.status(400).json({ error: 'Write a short name and the message' });
+  if (+b.id) await q('UPDATE wa_quick SET title=$2, body=$3 WHERE id=$1', [+b.id, title, body]); else await q('INSERT INTO wa_quick(title,body,created_by) VALUES($1,$2,$3)', [title, body, req.user.name]);
+  res.json({ ok: true });
+}));
+app.delete('/api/wa/quick/:id', waNeed, wrap(async (req, res) => { if (!waMgr(req.user)) return res.status(403).json({ error: 'Not allowed' }); await waInboxInit(); await q('DELETE FROM wa_quick WHERE id=$1', [+req.params.id]); res.json({ ok: true }); }));
+// auto-replies per number: welcome (first message, or after 24 h quiet) and away (outside office hours, once per 6 h)
+const WA_HRS_DEF = { days: [1, 2, 3, 4, 5, 6], from: '09:30', to: '18:30' };
+app.get('/api/wa/auto/:line', superOnly, wrap(async (req, res) => {
+  await waInboxInit(); const r = (await q('SELECT key, label, welcome, away, hours FROM wa_numbers WHERE key=$1', [req.params.line])).rows[0]; if (!r) return res.status(404).json({ error: 'Not found' });
+  res.json({ ...r, hours: r.hours || WA_HRS_DEF });
+}));
+app.put('/api/wa/auto/:line', superOnly, wrap(async (req, res) => {
+  await waInboxInit(); const b = req.body || {}, h = b.hours || {}, hm = v => /^\d{2}:\d{2}$/.test(v || '') ? v : null;
+  const hours = { days: (Array.isArray(h.days) ? h.days : WA_HRS_DEF.days).map(Number).filter(d => d >= 0 && d <= 6), from: hm(h.from) || WA_HRS_DEF.from, to: hm(h.to) || WA_HRS_DEF.to };
+  const r = await q('UPDATE wa_numbers SET welcome=$2, away=$3, hours=$4 WHERE key=$1', [req.params.line, String(b.welcome || '').trim().slice(0, 1000) || null, String(b.away || '').trim().slice(0, 1000) || null, JSON.stringify(hours)]);
+  if (!r.rowCount) return res.status(404).json({ error: 'Not found' }); res.json({ ok: true });
+}));
+async function waAuto(n, t, inWaId) {
+  if (!n || !n.enabled || !waReady(n)) return;
+  const cfg = (await q('SELECT welcome, away, hours FROM wa_numbers WHERE key=$1', [n.key])).rows[0]; if (!cfg || (!cfg.welcome && !cfg.away)) return;
+  const now = new Date(), ist = new Date(now.toLocaleString('en-US', { timeZone: TZ })), hrs = cfg.hours || WA_HRS_DEF, hm = String(ist.getHours()).padStart(2, '0') + ':' + String(ist.getMinutes()).padStart(2, '0');
+  const open = (hrs.days || []).includes(ist.getDay()) && hm >= (hrs.from || '00:00') && hm < (hrs.to || '23:59');
+  const quiet = !t.last_in_at || now - new Date(t.last_in_at) > 24 * 36e5;   // t = thread before this message
+  const send = async (text, col) => {
+    const r = await graph(`/${n.phone_id}/messages`, { method: 'POST', token: n.token, json: { messaging_product: 'whatsapp', recipient_type: 'individual', to: t.wa_phone, context: { message_id: inWaId }, type: 'text', text: { body: text } } });
+    const wid = r.messages && r.messages[0] && r.messages[0].id;
+    await q(`INSERT INTO wa_messages(thread_id,dir,wa_id,type,body,status,category,sent_by_name) VALUES($1,'out',$2,'text',$3,'sent','service','Auto-reply')`, [t.id, wid || null, text]);
+    await q(`UPDATE wa_threads SET ${col}=now(), last_at=now() WHERE id=$1`, [t.id]);
+  };
+  if (!open && cfg.away && (!t.away_at || now - new Date(t.away_at) > 6 * 36e5)) return send(cfg.away, 'away_at');
+  if (cfg.welcome && quiet && (!t.welcome_at || now - new Date(t.welcome_at) > 24 * 36e5)) return send(cfg.welcome, 'welcome_at');
+}
+// reports: received / sent, first-reply time, by staff, per day
+app.get('/api/wa/report', waNeed, wrap(async (req, res) => {
+  await waInboxInit();
+  const today = await todayIST(), from = isDate(req.query.from) ? req.query.from : today.slice(0, 8) + '01', to = isDate(req.query.to) ? req.query.to : today;
+  let keys = (await waMineR(req)).map(n => n.key); if (req.query.line && keys.includes(String(req.query.line))) keys = [String(req.query.line)];
+  if (!keys.length) return res.json({ from, to, totals: {}, staff: [], days: [] });
+  const P = [keys, from, to], R = `t.line = ANY($1::text[]) AND (m.created_at AT TIME ZONE '${TZ}')::date BETWEEN $2 AND $3`;
+  const tot = (await q(`SELECT COUNT(*) FILTER (WHERE m.dir='in')::int received, COUNT(*) FILTER (WHERE m.dir='out' AND COALESCE(m.sent_by_name,'')<>'Auto-reply')::int sent, COUNT(*) FILTER (WHERE m.dir='out' AND m.sent_by_name='Auto-reply')::int auto,
+    COUNT(DISTINCT m.thread_id) FILTER (WHERE m.dir='in')::int chats FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id WHERE ${R}`, P)).rows[0];
+  const fr = (await q(`WITH fi AS (SELECT m.thread_id, MIN(m.created_at) t_in FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id WHERE m.dir='in' AND ${R} GROUP BY m.thread_id),
+    x AS (SELECT fi.*, (SELECT MIN(o.created_at) FROM wa_messages o WHERE o.thread_id=fi.thread_id AND o.dir='out' AND o.created_at>fi.t_in AND COALESCE(o.sent_by_name,'')<>'Auto-reply') t_out FROM fi)
+    SELECT ROUND(AVG(EXTRACT(EPOCH FROM t_out-t_in)/60) FILTER (WHERE t_out IS NOT NULL))::int avg_min, COUNT(*) FILTER (WHERE t_out IS NULL)::int not_replied FROM x`, P)).rows[0];
+  const staff = (await q(`SELECT m.sent_by_name name, COUNT(*)::int sent, COUNT(DISTINCT m.thread_id)::int chats FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id WHERE m.dir='out' AND m.sent_by_name IS NOT NULL AND m.sent_by_name<>'Auto-reply' AND ${R} GROUP BY 1 ORDER BY 2 DESC`, P)).rows;
+  const days = (await q(`SELECT to_char((m.created_at AT TIME ZONE '${TZ}')::date,'YYYY-MM-DD') d, COUNT(*) FILTER (WHERE m.dir='in')::int received, COUNT(*) FILTER (WHERE m.dir='out')::int sent FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id WHERE ${R} GROUP BY 1 ORDER BY 1`, P)).rows;
+  const now = (await q(`SELECT COUNT(*) FILTER (WHERE COALESCE(t.status,'open')='open')::int open, COUNT(*) FILTER (WHERE COALESCE(t.status,'open')='open' AND t.assigned_to IS NULL)::int unassigned FROM wa_threads t WHERE t.line = ANY($1::text[])`, [keys])).rows[0];
+  const lab = (await q(`SELECT l.name, l.color, COUNT(t.id)::int n FROM wa_labels l LEFT JOIN wa_threads t ON l.id=ANY(COALESCE(t.labels,'{}')) AND t.line = ANY($1::text[]) GROUP BY l.id ORDER BY n DESC`, [keys])).rows;
+  res.set('Cache-Control', 'no-store').json({ from, to, totals: { ...tot, ...fr, ...now }, staff, days, labels: lab });
 }));
 app.post('/api/wa/test', superOnly, wrap(async (req, res) => {   // check every number and account with Meta
   const c = await waCfg(true), out = { wabas: [] };

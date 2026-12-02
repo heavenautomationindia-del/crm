@@ -567,6 +567,19 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 64 — WhatsApp team inbox (like Rago Team Inbox)
+
+Same numbers and chats as before (G Media connected; add Heaven the same way in WhatsApp → ⚙ Setup → Numbers). New in the WhatsApp page:
+- **Tabs**: **New** (nobody has replied yet) · **Open** · **Mine** · **Unassigned** · **Closed**, with counts. **Label filter** next to search.
+- Chat bar: **labels** (＋ Label), **Assigned to** (anyone who can use that number — they get a notification), **✓ Close chat / ↺ Reopen**. A closed chat opens again when the customer writes. The first person to reply gets the chat automatically.
+- **📝 Internal note** (switch next to Reply): yellow note only the team sees; @name tags a person.
+- Team lines in the chat: "Assigned to …", "Chat closed by …".
+- **⚡ Quick replies**: ⚡ button or type **/** — saved answers, **{name}** = customer's first name.
+- **😊 Emoji** picker (computer; phones use the keyboard).
+- **🤖 Auto-replies per number** (Setup → Numbers → 🤖): **welcome** message (new customer or after 24 h quiet) and **away** message outside office days/hours (once per 6 h). Free — they answer the customer's own message.
+- **📊 WhatsApp reports**: chats, messages received, replies sent, average first-reply time, not replied, open / unassigned now, per day chart, by staff, labels.
+- Setup → **🏷 Labels** and **⚡ Quick replies** (Super Admin / admins). Default labels: Hot lead, Quotation sent, Paid, Complaint, Follow up.
+
 ## Version 63 — Work form prices by the engineer (with / without GST), document type, payments per branch, payment date
 
 - **Work form**: the office adds only product, qty and details — **no price** when creating the ticket.
