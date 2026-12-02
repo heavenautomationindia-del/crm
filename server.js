@@ -924,7 +924,7 @@ const pushTo = async (uid, title, body, sid, extra = {}) => {
     .catch(e => (e.statusCode === 404 || e.statusCode === 410) ? q('DELETE FROM push_subs WHERE id=$1', [s.id]) : console.error('push failed', e.statusCode || e.message))));
 };
 const notify = async (ids, title, body, sid, link) => {
-  for (const id of [...new Set(ids)].filter(Boolean)) { await q('INSERT INTO notifications(user_id,title,body,service_id,link) VALUES($1,$2,$3,$4,$5)', [id, title, body, sid || null, link || null]); pushTo(id, title, body, sid).catch(() => {}); }
+  for (const id of [...new Set(ids)].filter(Boolean)) { await q('INSERT INTO notifications(user_id,title,body,service_id,link) VALUES($1,$2,$3,$4,$5)', [id, title, body, sid || null, link || null]); pushTo(id, title, body, sid, link ? { url: '/?att=' + encodeURIComponent(link), att: link, tag: 'rago-' + String(link).replace(/[^a-z0-9]/gi, '-') } : (sid ? {} : { url: '/' })).catch(() => {}); }
 };
 // who hears about a job: the Super Admin(s) + admin staff of that job's brand (or admin staff with no brand)
 const admins = async brandId => (await q(`SELECT id FROM users WHERE active AND (role=$1 OR (role='Admin' AND (brand_id IS NULL OR brand_id=$2)))`, [SUPER, brandId || 0])).rows.map(r => r.id);
@@ -1102,7 +1102,8 @@ app.get('/api/services/:id', wrap(async (req, res) => {
     }
   } catch (e) { console.error('previous services failed', e.message); previous = []; }
   const voices = (await q(`SELECT id, user_id, user_name, role, duration, created_at FROM service_voice WHERE service_id=$1 ORDER BY id`, [s.id])).rows;
-  res.json({ ...shape(s, req.user), payments: pay.rows, history: hist.rows, photos: ph.rows, previous, voices });
+  const mat = await matInfo(s.id);
+  res.json({ ...shape(s, req.user), payments: pay.rows, history: hist.rows, photos: ph.rows, previous, voices, materials: mat.items, mat_state: mat.state, mat_unreturned: mat.unreturned, mat_manage: matCan(req.user) });
 }));
 
 app.post('/api/services', need('service_create'), wrap(async (req, res) => {
@@ -1217,6 +1218,7 @@ app.post('/api/services/:id/pending', techOnly, wrap(async (req, res) => {
   if (s.status !== 'On-Process') return res.status(400).json({ error: 'Job is not in progress' });
   const reason = String(req.body.reason || '').trim(), rec = money(req.body.received);
   if (!reason) return res.status(400).json({ error: 'Please give a reason' });
+  { s.__by = req.user.name; const e = await matUsed(s, req.body.used); if (e) return res.status(400).json({ error: e }); }
   await q(`UPDATE services SET status='Work Pending', work_status='Pending', pending_reason=$2, amount_received=amount_received+$3 WHERE id=$1`, [s.id, reason, rec]);
   await log(s.id, req.user.name, 'Marked pending: ' + reason + (rec ? ` · received ₹${rec}` : ''));
   await notify(await admins(s.brand_id), 'Work pending', `${req.user.name} marked #${s.ticket_no} pending: ${reason}${rec ? ` · collected ₹${rec}` : ''}`, s.id); res.json({ ok: true });
@@ -1228,12 +1230,26 @@ app.post('/api/services/:id/done', techOnly, wrap(async (req, res) => {
     return res.status(400).json({ error: 'Add a photo of the report book before finishing' });
   // Free or Paid? Paid → Cash (amount) or Bank (amount + transfer screenshot)
   const b = req.body, billing = b.billing;
-  if (!['Free', 'Paid', 'Billing'].includes(billing)) return res.status(400).json({ error: 'Choose Free service, Paid service or Billing' });
+  if (!['Free', 'Paid', 'Billing', 'Later'].includes(billing)) return res.status(400).json({ error: 'Choose Free, Paid, Pay later or Billing' });
+  { s.__by = req.user.name; const e = await matUsed(s, b.used); if (e) return res.status(400).json({ error: e }); }
+  const wantBill = !!b.make_bill && billing !== 'Billing';
+  if (wantBill && (!/^data:image\/png;base64,/.test(b.sign_tech || '') || !/^data:image\/png;base64,/.test(b.sign_cust || ''))) return res.status(400).json({ error: 'Both signatures are needed to make the bill — engineer and customer' });
+  if ((await q(`SELECT 1 FROM svc_materials WHERE service_id=$1 AND status='requested'`, [s.id])).rows.length) return res.status(400).json({ error: 'Some extra material is still waiting for admin to add it. Ask admin to add it first.' });
+  if (wantBill) await workBillMake(s, b, req.user);
+  if (billing === 'Later') {   // engineer does not know the charge: office fixes the amount and collects it later
+    const charge = money(b.charge);
+    await q(`UPDATE services SET status='Awaiting Payment', work_status='Done', work_done_on=now(), completion_note=$2, pending_reason=NULL, billing_type='Pay Later', pay_mode=NULL${charge || wantBill ? ', charges_applied=$3' : ''} WHERE id=$1`, charge || wantBill ? [s.id, b.note || null, wantBill ? (await q('SELECT bill_total FROM services WHERE id=$1', [s.id])).rows[0].bill_total : charge] : [s.id, b.note || null]);
+    await log(s.id, req.user.name, 'Work done' + (b.note ? ': ' + b.note : '') + ' · 🕒 Pay later' + (wantBill ? ' · bill signed by customer' : ''));
+    await notify(await admins(s.brand_id), '🕒 Work done — pay later', `${req.user.name} finished #${s.ticket_no} (${s.customer}). Customer will pay later — fix the amount and collect it.`, s.id);
+    await matNotifyUnreturned(s, req.user);
+    return res.json({ ok: true });
+  }
   if (billing === 'Billing') {   // office prepares a quotation / bill — the job leaves the technician's list
     await q(`UPDATE services SET status='Billing', work_status='Done', work_done_on=now(), completion_note=$2, pending_reason=NULL, billing_type='Billing', bill_state=COALESCE(bill_state,'Quotation') WHERE id=$1`, [s.id, b.note || null]);
     await log(s.id, req.user.name, 'Work done' + (b.note ? ': ' + b.note : '') + ' · sent for billing');
     const billers = (await q(`SELECT id FROM users WHERE active AND (role=$1 OR ('billing'=ANY(permissions) AND (brand_id IS NULL OR brand_id=$2)))`, [SUPER, s.brand_id])).rows.map(x => x.id);
     await notify(billers, '🧾 Ready for billing', `${req.user.name} finished #${s.ticket_no} — prepare the quotation / bill`, s.id);
+    await matNotifyUnreturned(s, req.user);
     return res.json({ ok: true });
   }
   let mode = null, amt = 0;
@@ -1252,7 +1268,7 @@ app.post('/api/services/:id/done', techOnly, wrap(async (req, res) => {
   const adminMsg = billing === 'Free' ? `${req.user.name} finished #${s.ticket_no} as a FREE service. Confirm to close.`
     : mode === 'Cash' ? `${req.user.name} finished #${s.ticket_no}. Cash collected ₹${Number(s.amount_received) + cash} in total. Confirm once handed over.`
     : `${req.user.name} finished #${s.ticket_no}. Customer paid ₹${amt} by bank — check the screenshot and confirm.`;
-  await notify(await admins(s.brand_id), 'Work done — payment pending', adminMsg, s.id); res.json({ ok: true });
+  await notify(await admins(s.brand_id), 'Work done — payment pending', adminMsg, s.id); await matNotifyUnreturned(s, req.user); res.json({ ok: true });
 }));
 // technician taps Call / WhatsApp on a job they are assigned to (kept in the job history)
 app.post('/api/services/:id/contact', techOnly, wrap(async (req, res) => {
@@ -1301,8 +1317,25 @@ app.post('/api/services/:id/settle', need('payments'), wrap(async (req, res) => 
   // discount: actual amount − discount = final amount (shown to the customer)
   const disc = b.discount_on ? money(b.discount) : 0, actual = b.discount_on ? money(b.actual) : null;
   if (b.discount_on && (actual <= 0 || disc > actual)) return res.status(400).json({ error: 'Enter the actual amount and a discount that is not more than it' });
+  if (s.billing_type === 'Pay Later' && cashDue <= 0 && bankDue <= 0 && close) {
+    if (b.free) {
+      await q(`UPDATE services SET charges_applied=0, status='Resolved', resolved_on=now(), approval='Approved' WHERE id=$1`, [s.id]);
+      await log(s.id, req.user.name, 'Pay later → no charge (free) — work completed');
+      await notify([s.technician_id, s.helper_id], 'Job closed', `#${s.ticket_no}: closed as free — work completed`, s.id); return res.json({ ok: true });
+    }
+    const amt = money(b.amount), mode = ['Cash', 'Bank', 'UPI'].includes(b.mode) ? b.mode : null, acc = ST().BANKS.includes(b.account) ? b.account : null;
+    if (amt <= 0) return res.status(400).json({ error: 'Enter the amount the customer paid' });
+    if (!mode) return res.status(400).json({ error: 'Choose how the customer paid: Cash, Bank or UPI' });
+    if (!acc) return res.status(400).json({ error: 'Choose the account that received the money' });
+    const act = actual ?? amt + disc;
+    await q(`INSERT INTO payments(service_id,amount,bank,note,approval,received_by,mode,actual,disc) VALUES($1,$2,$3,$4,'Approved',$5,$6,$7,$8)`, [s.id, amt, acc, `Pay later${s.bill_no ? ' · bill #' + s.bill_no : ''}${disc ? ` · discount ₹${disc}` : ''}`, req.user.name, mode, act, disc]);
+    await q(`UPDATE services SET charges_applied=$2, discount=COALESCE(discount,0)+$3, status='Resolved', resolved_on=now(), approval='Approved' WHERE id=$1`, [s.id, act, disc]);
+    await log(s.id, req.user.name, `Pay later amount received · ${mode} ₹${amt} into ${acc}${disc ? ` (actual ₹${act} − discount ₹${disc})` : ''} — work completed`);
+    await notify([s.technician_id, s.helper_id], 'Job closed', `#${s.ticket_no}: customer paid ₹${amt} — work completed`, s.id);
+    return res.json({ ok: true });
+  }
   // a bill made in the office: the customer pays the office directly
-  if (s.bill_state === 'Billed' && cashDue <= 0 && bankDue <= 0 && close) {
+  if (s.bill_state === 'Billed' && s.billing_type !== 'Free' && cashDue <= 0 && bankDue <= 0 && close) {
     const due = Number(s.bill_total) || 0, act = actual ?? due, fin = Math.round((act - disc) * 100) / 100, mode = ['Cash', 'Bank', 'UPI'].includes(b.mode) ? b.mode : null;
     if (!mode) return res.status(400).json({ error: 'Choose how the customer paid: Cash, Bank or UPI' });
     const acc = ST().BANKS.includes(b.account) ? b.account : null;
@@ -1739,6 +1772,316 @@ app.get('/cal/:tok.ics', wrap(async (req, res) => {
 
 // ---------- payments overview (Dashboard + "Payments" page) ----------
 // Who paid on a day (customer, ticket, amount, mode), day / month totals and ticket status counts — brand-scoped.
+// ---------- 🧰 Work form: materials for a ticket (office issues, engineer marks used / asks for more, unused comes back to the store) ----------
+const matCan = u => isSuper(u) || can(u, 'service_create') || can(u, 'service_edit') || can(u, 'billing');
+const MQ = v => Math.max(0, Math.round((+v || 0) * 1000) / 1000);
+async function matInit() {
+  if (ACC_READY.has('mat' + coId())) return;
+  await q(`CREATE TABLE IF NOT EXISTS svc_materials (id SERIAL PRIMARY KEY, service_id INT NOT NULL REFERENCES services(id) ON DELETE CASCADE, product_id INT, name TEXT NOT NULL, unit TEXT,
+    issued NUMERIC(12,3) DEFAULT 0, used NUMERIC(12,3), returned NUMERIC(12,3) DEFAULT 0, rate NUMERIC(12,2) DEFAULT 0, note TEXT, status TEXT DEFAULT 'issued', requested_by TEXT, added_by TEXT, created_at TIMESTAMPTZ DEFAULT now());
+    CREATE INDEX IF NOT EXISTS idx_svcmat ON svc_materials(service_id);
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS mat_state TEXT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS mat_returned_at TIMESTAMPTZ;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS mat_returned_by TEXT;`);
+  ACC_READY.add('mat' + coId());
+}
+async function matInfo(sid) {
+  await matInit();
+  const items = (await q(`SELECT m.*, p.stock FROM svc_materials m LEFT JOIN bl_products p ON p.id=m.product_id WHERE m.service_id=$1 AND m.status<>'rejected' ORDER BY m.id`, [sid]).catch(() => q(`SELECT * FROM svc_materials WHERE service_id=$1 AND status<>'rejected' ORDER BY id`, [sid]))).rows
+    .map(m => ({ ...m, issued: +m.issued, used: m.used == null ? null : +m.used, returned: +m.returned, rate: +m.rate, stock: m.stock == null ? null : +m.stock }));
+  const st = ((await q('SELECT mat_state, status FROM services WHERE id=$1', [sid])).rows[0] || {});
+  const done = ['Awaiting Payment', 'Resolved', 'Billing'].includes(st.status);
+  const unreturned = done && st.mat_state !== 'returned' ? items.filter(m => m.status === 'issued' && m.issued - (m.used ?? m.issued) - m.returned > 0.0005).map(m => ({ id: m.id, name: m.name, unit: m.unit, qty: MQ(m.issued - (m.used ?? m.issued) - m.returned) })) : [];
+  return { items, state: st.mat_state || null, unreturned };
+}
+const matLoad = async (req, res) => {
+  await matInit();
+  const s = (await q(`${SELECT} WHERE s.id=$1`, [req.params.id])).rows[0];
+  if (!s) { res.status(404).json({ error: 'Not found' }); return null; }
+  if (!brandOK(req.user, s)) { res.status(403).json({ error: 'This ticket belongs to another brand' }); return null; }
+  if (isTech(req.user) ? ![s.technician_id, s.helper_id].includes(req.user.id) : !matCan(req.user)) { res.status(403).json({ error: 'Not allowed' }); return null; }
+  return s;
+};
+// products a service admin can pick (no billing permission needed)
+app.get('/api/svc-products', wrap(async (req, res) => {
+  if (!matCan(req.user) && !isTech(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const p = ['%' + String(req.query.q || '').trim() + '%'], w = ['p.active', `p.kind='product'`, '(p.name ILIKE $1 OR p.sku ILIKE $1 OR p.category ILIKE $1)'];
+  const br = +req.query.brand || brQ(req) || (req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : 0);
+  if (br) { p.push(br); w.push(`(p.brand_id IS NULL OR p.brand_id=$${p.length})`); }
+  const items = (await q(`SELECT p.id, p.name, p.unit, p.price, p.price_incl, p.tax, p.stock, p.category FROM bl_products p WHERE ${w.join(' AND ')} ORDER BY lower(p.name) LIMIT 40`, p).catch(() => ({ rows: [] }))).rows;
+  res.json({ items });
+}));
+async function matAddOne(s, it, by) {
+  const qty = MQ(it.qty), name = String(it.name || '').trim().slice(0, 160);
+  let pid = +it.product_id || null, unit = String(it.unit || '').trim().slice(0, 20) || 'Nos', rate = money(it.rate);
+  if (pid) { const pr = (await q('SELECT id, name, unit, price FROM bl_products WHERE id=$1', [pid])).rows[0]; if (!pr) return 'Product not found'; unit = it.unit || pr.unit || unit; if (!it.name) it.name = pr.name; }
+  else if (it.save_product && name) {   // new product goes into the product list too
+    pid = (await q(`INSERT INTO bl_products(name,unit,price,kind,brand_id,description) VALUES($1,$2,$3,'product',$4,$5) RETURNING id`, [name, unit, rate, s.brand_id || null, String(it.note || '').slice(0, 300) || null])).rows[0].id;
+  }
+  const nm = String(it.name || name).trim().slice(0, 160); if (!nm) return 'Enter the material name';
+  if (qty <= 0) return `Enter the quantity for ${nm}`;
+  const r = (await q(`INSERT INTO svc_materials(service_id,product_id,name,unit,issued,rate,note,status,added_by) VALUES($1,$2,$3,$4,$5,$6,$7,'issued',$8) RETURNING id`, [s.id, pid, nm, unit, qty, rate, String(it.note || '').slice(0, 300) || null, by])).rows[0];
+  if (pid) await blStockMove(pid, -qty, 'issue', null, `Given to engineer · ticket #${s.ticket_no}`, by);
+  return { id: r.id, name: nm, qty };
+}
+app.post('/api/services/:id/materials', wrap(async (req, res) => {
+  if (!matCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const s = await matLoad(req, res); if (!s) return;
+  if (['Resolved', 'Cancelled'].includes(s.status)) return res.status(400).json({ error: 'This ticket is closed' });
+  const list = Array.isArray((req.body || {}).items) ? req.body.items.slice(0, 60) : [];
+  if (!list.length) return res.status(400).json({ error: 'Add at least one material' });
+  const done = [];
+  for (const it of list) { const r = await matAddOne(s, it, req.user.name); if (typeof r === 'string') return res.status(400).json({ error: r, added: done.length }); done.push(r); }
+  await q(`UPDATE services SET mat_state=NULL WHERE id=$1 AND mat_state='returned'`, [s.id]);
+  await log(s.id, req.user.name, '🧰 Work form: ' + done.map(d => `${d.name} × ${d.qty}`).join(', '));
+  if (s.technician_id && ['Work Not Started', 'On-Process', 'Work Pending'].includes(s.status)) await notify([s.technician_id, s.helper_id], '🧰 Materials added to your job', `#${s.ticket_no}: ${done.map(d => `${d.name} × ${d.qty}`).join(', ')}`, s.id);
+  res.json({ ok: true, added: done });
+}));
+app.patch('/api/services/:id/materials/:mid', wrap(async (req, res) => {
+  if (!matCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const s = await matLoad(req, res); if (!s) return;
+  const m = (await q('SELECT * FROM svc_materials WHERE id=$1 AND service_id=$2', [+req.params.mid, s.id])).rows[0]; if (!m) return res.status(404).json({ error: 'Not found' });
+  if (['Resolved', 'Cancelled'].includes(s.status) || s.mat_state === 'returned') return res.status(400).json({ error: 'This ticket is closed' });
+  const b = req.body || {};
+  if (b.qty !== undefined) { const qn = MQ(b.qty); if (qn <= 0) return res.status(400).json({ error: 'Quantity must be more than 0' }); if (m.used != null && qn < +m.used) return res.status(400).json({ error: `The engineer already used ${+m.used}` });
+    const d = qn - +m.issued; if (d && m.product_id && m.status === 'issued') await blStockMove(m.product_id, -d, 'issue', null, `Changed for ticket #${s.ticket_no}`, req.user.name);
+    await q('UPDATE svc_materials SET issued=$2 WHERE id=$1', [m.id, qn]); }
+  if (b.rate !== undefined) await q('UPDATE svc_materials SET rate=$2 WHERE id=$1', [m.id, money(b.rate)]);
+  if (b.note !== undefined) await q('UPDATE svc_materials SET note=$2 WHERE id=$1', [m.id, String(b.note || '').slice(0, 300) || null]);
+  res.json({ ok: true });
+}));
+app.delete('/api/services/:id/materials/:mid', wrap(async (req, res) => {
+  if (!matCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const s = await matLoad(req, res); if (!s) return;
+  const m = (await q('SELECT * FROM svc_materials WHERE id=$1 AND service_id=$2', [+req.params.mid, s.id])).rows[0]; if (!m) return res.status(404).json({ error: 'Not found' });
+  if (+m.used > 0) return res.status(400).json({ error: 'The engineer already used this material' });
+  if (m.product_id && m.status === 'issued' && +m.issued - +m.returned > 0) await blStockMove(m.product_id, +m.issued - +m.returned, 'return', null, `Removed from ticket #${s.ticket_no}`, req.user.name);
+  await q('DELETE FROM svc_materials WHERE id=$1', [m.id]);
+  await log(s.id, req.user.name, `🧰 Removed ${m.name} from the work form`); res.json({ ok: true });
+}));
+// engineer bought / needs extra material → office adds it to the list
+app.post('/api/services/:id/materials/request', wrap(async (req, res) => {
+  const s = await matLoad(req, res); if (!s) return;
+  if (['Resolved', 'Cancelled'].includes(s.status)) return res.status(400).json({ error: 'This ticket is closed' });
+  const b = req.body || {}, name = String(b.name || '').trim().slice(0, 160), qty = MQ(b.qty);
+  if (!name) return res.status(400).json({ error: 'Write the material name' });
+  if (qty <= 0) return res.status(400).json({ error: 'Enter the quantity' });
+  await q(`INSERT INTO svc_materials(service_id,name,unit,issued,rate,note,status,requested_by) VALUES($1,$2,$3,$4,$5,$6,'requested',$7)`, [s.id, name, String(b.unit || 'Nos').slice(0, 20), qty, money(b.rate), String(b.note || '').slice(0, 300) || null, req.user.name]);
+  await log(s.id, req.user.name, `🧰 Asked for extra material: ${name} × ${qty}${b.note ? ' — ' + b.note : ''}`);
+  await notify(await admins(s.brand_id), '🧰 Extra material — please add', `${req.user.name} · #${s.ticket_no}: ${name} × ${qty}${b.bought ? ' (bought on site)' : ''}${b.note ? ' — ' + String(b.note).slice(0, 80) : ''}`, s.id);
+  res.json({ ok: true });
+}));
+app.post('/api/services/:id/materials/:mid/approve', wrap(async (req, res) => {
+  if (!matCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const s = await matLoad(req, res); if (!s) return;
+  const m = (await q(`SELECT * FROM svc_materials WHERE id=$1 AND service_id=$2 AND status='requested'`, [+req.params.mid, s.id])).rows[0]; if (!m) return res.status(404).json({ error: 'Not found' });
+  const b = req.body || {};
+  if (b.reject) { await q(`UPDATE svc_materials SET status='rejected' WHERE id=$1`, [m.id]); await log(s.id, req.user.name, `🧰 Extra material not added: ${m.name}`); await notify([s.technician_id, s.helper_id], '🧰 Extra material not added', `#${s.ticket_no}: ${m.name}${b.reason ? ' — ' + String(b.reason).slice(0, 100) : ''}`, s.id); return res.json({ ok: true }); }
+  const qty = b.qty !== undefined ? MQ(b.qty) : +m.issued, rate = b.rate !== undefined ? money(b.rate) : +m.rate;
+  if (qty <= 0) return res.status(400).json({ error: 'Enter the quantity' });
+  let pid = +b.product_id || null, nm = m.name, unit = m.unit;
+  if (pid) { const pr = (await q('SELECT id, name, unit FROM bl_products WHERE id=$1', [pid])).rows[0]; if (!pr) return res.status(400).json({ error: 'Product not found' }); nm = pr.name; unit = pr.unit || unit; }
+  else if (b.save_product) pid = (await q(`INSERT INTO bl_products(name,unit,price,kind,brand_id) VALUES($1,$2,$3,'product',$4) RETURNING id`, [String(b.name || m.name).slice(0, 160), unit || 'Nos', rate, s.brand_id || null])).rows[0].id;
+  // bought on site → it comes into stock and goes out at once (no change); from the store → stock goes down
+  const bought = !!b.bought;
+  await q(`UPDATE svc_materials SET status='issued', product_id=$2, name=$3, unit=$4, issued=$5, rate=$6, added_by=$7 WHERE id=$1`, [m.id, pid, String(b.name || nm).slice(0, 160), unit, qty, rate, req.user.name]);
+  if (pid && !bought) await blStockMove(pid, -qty, 'issue', null, `Extra for ticket #${s.ticket_no}`, req.user.name);
+  await log(s.id, req.user.name, `🧰 Extra material added: ${b.name || nm} × ${qty}${bought ? ' (bought on site)' : ''}`);
+  await notify([s.technician_id, s.helper_id], '🧰 Extra material added', `#${s.ticket_no}: ${b.name || nm} × ${qty} — it is in your work form now`, s.id);
+  res.json({ ok: true });
+}));
+// engineer marks what was used (pending / finish); the rest goes back to the store
+async function matUsed(s, used) {
+  await matInit();
+  if (!used || typeof used !== 'object') return null;
+  const rows = (await q(`SELECT id, name, issued FROM svc_materials WHERE service_id=$1 AND status='issued'`, [s.id])).rows;
+  for (const m of rows) if (used[m.id] !== undefined) { const u = MQ(used[m.id]); if (u > +m.issued + 0.0005) return `${m.name}: used ${u} is more than given (${+m.issued})`; }
+  const parts = [];
+  for (const m of rows) if (used[m.id] !== undefined) { const u = MQ(used[m.id]); await q('UPDATE svc_materials SET used=$2 WHERE id=$1', [m.id, u]); parts.push(`${m.name} ${u}/${+m.issued}`); }
+  if (parts.length) await log(s.id, s.__by || 'Engineer', '🧰 Materials used: ' + parts.join(', '));
+  return null;
+}
+async function matNotifyUnreturned(s, u) {
+  const m = await matInfo(s.id); if (!m.unreturned.length) return;
+  await notify(await admins(s.brand_id), '📦 Material to collect', `${u.name} · #${s.ticket_no}: ${m.unreturned.map(x => `${x.name} × ${x.qty}`).join(', ')} not used — collect it back`, s.id);
+}
+// office collects the unused material → back in stock
+app.post('/api/services/:id/materials/return', wrap(async (req, res) => {
+  if (!matCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const s = await matLoad(req, res); if (!s) return;
+  const m = await matInfo(s.id); if (!m.unreturned.length) return res.status(400).json({ error: 'Nothing to collect' });
+  const got = (req.body || {}).qty || {};
+  const parts = [];
+  for (const x of m.unreturned) {
+    const g = got[x.id] !== undefined ? Math.min(MQ(got[x.id]), x.qty) : x.qty, row = m.items.find(i => i.id === x.id);
+    if (g > 0) { await q('UPDATE svc_materials SET returned=returned+$2 WHERE id=$1', [x.id, g]); if (row.product_id) await blStockMove(row.product_id, g, 'return', null, `Returned from ticket #${s.ticket_no}`, req.user.name); }
+    if (g < x.qty) await q('UPDATE svc_materials SET used=COALESCE(used,issued)+$2 WHERE id=$1', [x.id, MQ(x.qty - g)]);   // not returned = counted as used / lost
+    parts.push(`${x.name} ${g}${g < x.qty ? ` (missing ${MQ(x.qty - g)})` : ''}`);
+  }
+  await q(`UPDATE services SET mat_state='returned', mat_returned_at=now(), mat_returned_by=$2 WHERE id=$1`, [s.id, req.user.name]);
+  await log(s.id, req.user.name, '📦 Material received back: ' + parts.join(', '));
+  await notify([s.technician_id, s.helper_id], '📦 Material received', `#${s.ticket_no}: admin received ${parts.join(', ')}`, s.id);
+  res.json({ ok: true });
+}));
+// tickets whose unused material is still with the engineer
+app.get('/api/materials/pending', wrap(async (req, res) => {
+  await matInit();
+  const tech = isTech(req.user); if (!tech && !matCan(req.user)) return res.json({ items: [] });
+  const p = [], w = [`s.status IN ('Awaiting Payment','Resolved','Billing')`, `COALESCE(s.mat_state,'')<>'returned'`, `m.status='issued'`, `m.issued - COALESCE(m.used, m.issued) - m.returned > 0.0005`];
+  if (tech) { p.push(req.user.id); w.push(`(s.technician_id=$1 OR s.helper_id=$1)`); }
+  else { const br = brQ(req) || (req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : 0); if (br) { p.push(br); w.push(`s.brand_id=$${p.length}`); } }
+  const rows = (await q(`SELECT s.id, s.ticket_no, COALESCE(NULLIF(c.company,''), c.name) customer, t.name technician, s.work_done_on, string_agg(m.name || ' × ' || trim(to_char(m.issued - COALESCE(m.used, m.issued) - m.returned, 'FM999990.###')), ', ' ORDER BY m.id) items
+    FROM svc_materials m JOIN services s ON s.id=m.service_id LEFT JOIN customers c ON c.id=s.customer_id LEFT JOIN users t ON t.id=s.technician_id WHERE ${w.join(' AND ')} GROUP BY s.id, c.company, c.name, t.name ORDER BY s.work_done_on DESC NULLS LAST LIMIT 100`, p)).rows;
+  res.json({ items: rows });
+}));
+// work bill: used materials + service charge, signed by engineer and customer
+async function workBillMake(s, b, u) {
+  const mats = (await q(`SELECT name, unit, used, issued, rate FROM svc_materials WHERE service_id=$1 AND status='issued' ORDER BY id`, [s.id])).rows;
+  const free = b.billing === 'Free';
+  const items = mats.map(m => ({ d: m.name + (m.unit ? ` (${m.unit})` : ''), q: MQ(m.used ?? m.issued), r: free ? 0 : +m.rate })).filter(i => i.q > 0);
+  const charge = free ? 0 : money(b.charge); if (charge > 0) items.push({ d: 'Service charge', q: 1, r: charge });
+  const total = Math.round(items.reduce((t, i) => t + i.q * i.r, 0) * 100) / 100;
+  const no = s.bill_no || (await q(`SELECT COALESCE(MAX(bill_no),1000)+1 n FROM services`)).rows[0].n;
+  await q(`UPDATE services SET bill_items=$2, bill_total=$3, bill_no=$4, bill_state='Billed', billed_at=now(), bill_note=COALESCE(bill_note,$5) WHERE id=$1`, [s.id, JSON.stringify(items), total, no, free ? 'Free service' : null]);
+  for (const [k, st] of [['sign_tech', 'SignTech'], ['sign_cust', 'SignCust']]) {
+    const m = /^data:(image\/png);base64,([A-Za-z0-9+/=]+)$/.exec(b[k] || ''); if (!m) continue;
+    const buf = Buffer.from(m[2], 'base64'); if (buf.length > 1.5e6) continue;
+    await q('DELETE FROM service_photos WHERE service_id=$1 AND stage=$2', [s.id, st]);
+    await q('INSERT INTO service_photos(service_id,stage,caption,mime,data,uploaded_by) VALUES($1,$2,$3,$4,$5,$6)', [s.id, st, st === 'SignTech' ? u.name : (String(b.cust_name || '').slice(0, 80) || s.customer), m[1], buf, u.name]);
+  }
+  await log(s.id, u.name, `🧾 Work bill #${no} made on site · ₹${total} · signed by engineer and customer`);
+  return { no, total };
+}
+app.get('/api/services/:id/workbill', wrap(async (req, res) => {
+  const s = await mine(req, res); if (!s) return;
+  const sv = (await q('SELECT * FROM services WHERE id=$1', [s.id])).rows[0];
+  const sig = (await q(`SELECT stage, caption, mime, data, created_at FROM service_photos WHERE service_id=$1 AND stage IN ('SignTech','SignCust')`, [s.id])).rows, S = {};
+  sig.forEach(x => { S[x.stage] = x; });
+  const br = await q('SELECT legal_name, gstin, address, phone, email, logo, logo_mime FROM bl_brand WHERE brand_id=$1', [sv.brand_id]).then(r => r.rows[0] || {}).catch(() => ({}));
+  const mat = await matInfo(s.id), items = Array.isArray(sv.bill_items) ? sv.bill_items : [], total = items.reduce((t, i) => t + (+i.q || 0) * (+i.r || 0), 0);
+  const E = v => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const R = n => '₹' + (+n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const when = d => d ? new Date(d).toLocaleString('en-IN', { timeZone: TZ, dateStyle: 'medium', timeStyle: 'short' }) : '';
+  const img = x => x ? `<img src="data:${x.mime};base64,${x.data.toString('base64')}" alt="">` : '<div class="nosig">Not signed</div>';
+  const pay = sv.billing_type === 'Free' ? 'Free service' : sv.billing_type === 'Pay Later' ? 'Pay later — to be collected by the office' : sv.billing_type === 'Paid' ? `Paid on site · ${sv.pay_mode || ''} ${R((+sv.amount_received || 0) + (+sv.bank_amount || 0))}` : sv.status === 'Resolved' ? 'Paid' : 'Payment pending';
+  const left = mat.unreturned;
+  res.set('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Work bill #${E(sv.bill_no || '')} · Ticket #${s.ticket_no}</title>
+<style>body{font-family:-apple-system,Segoe UI,Arial,sans-serif;margin:0;background:#f4f2ee;color:#1d1d20}.pg{max-width:760px;margin:18px auto;background:#fff;border-radius:14px;padding:26px 28px;box-shadow:0 6px 24px rgba(0,0,0,.08)}
+.hd{display:flex;gap:14px;align-items:center;border-bottom:3px solid #e3aa2b;padding-bottom:14px}.hd img{max-height:56px;max-width:140px}.hd h1{margin:0;font-size:22px}.m{color:#666;font-size:13px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px}.bx{background:#faf8f3;border-radius:10px;padding:12px 14px}.bx small{display:block;color:#888;font-size:11px;text-transform:uppercase;letter-spacing:.06em;margin-bottom:4px}
+table{width:100%;border-collapse:collapse;margin-top:18px}th,td{padding:9px 8px;border-bottom:1px solid #eee;text-align:left;font-size:14px}th{font-size:11.5px;color:#777;text-transform:uppercase;letter-spacing:.05em}td:nth-child(n+2),th:nth-child(n+2){text-align:right}.tot td{font-weight:800;font-size:17px;border-bottom:0}
+.sig{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:22px}.sig div.s{border:1px dashed #ccc;border-radius:10px;padding:8px;text-align:center}.sig img{max-width:100%;height:90px;object-fit:contain}.sig b{display:block;font-size:13px;margin-top:4px}.nosig{height:90px;display:grid;place-items:center;color:#aaa}
+.left{margin-top:16px;border:1px solid #f0c36d;background:#fff8e6;border-radius:10px;padding:10px 14px;font-size:13.5px}.pay{margin-top:12px;font-weight:700}.btn{display:inline-block;margin:14px auto 0;background:#1d1d20;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;cursor:pointer}
+@media print{body{background:#fff}.pg{box-shadow:none;margin:0;border-radius:0}.np{display:none}}@media(max-width:560px){.two,.sig{grid-template-columns:1fr}.pg{padding:18px;margin:0;border-radius:0}}</style></head><body><div class="pg">
+<div class="hd">${br.logo ? `<img src="data:${br.logo_mime};base64,${br.logo.toString('base64')}" alt="">` : ''}<div><h1>${E(br.legal_name || s.brand || '')}</h1><div class="m">${E(br.address || '')}${br.phone ? ' · ' + E(br.phone) : ''}${br.gstin ? ' · GSTIN ' + E(br.gstin) : ''}</div></div></div>
+<div class="two"><div class="bx"><small>Work bill</small><b>#${E(sv.bill_no || '—')}</b> · Ticket #${s.ticket_no}<div class="m">${when(sv.billed_at || sv.work_done_on || new Date())}</div><div class="m">Engineer: ${E(s.technician || '')}${s.helper ? ' + ' + E(s.helper) : ''}</div></div>
+<div class="bx"><small>Customer</small><b>${E(s.customer || '')}</b>${s.customer_company ? `<div>${E(s.customer_company)}</div>` : ''}<div class="m">${E(s.phone || '')}</div><div class="m">${E(s.address || '')}</div></div></div>
+<div class="m" style="margin-top:12px">${E(s.service_type || '')} · ${E(s.request_details || '')}${sv.completion_note ? '<br>Work done: ' + E(sv.completion_note) : ''}</div>
+<table><tr><th>Material / work</th><th>Qty</th><th>Rate</th><th>Amount</th></tr>${items.map(i => `<tr><td>${E(i.d)}</td><td>${+i.q}</td><td>${R(i.r)}</td><td>${R((+i.q || 0) * (+i.r || 0))}</td></tr>`).join('') || '<tr><td colspan="4" class="m">No materials</td></tr>'}
+<tr class="tot"><td colspan="3">Total</td><td>${R(total)}</td></tr></table><div class="pay">${E(pay)}</div>
+${left.length ? `<div class="left">📦 <b>Material not used</b> (returned to the office): ${left.map(x => `${E(x.name)} × ${x.qty}`).join(', ')}</div>` : ''}
+<div class="sig"><div class="s">${img(S.SignTech)}<b>Engineer · ${E((S.SignTech || {}).caption || s.technician || '')}</b></div><div class="s">${img(S.SignCust)}<b>Customer · ${E((S.SignCust || {}).caption || s.customer || '')}</b></div></div>
+<div class="np" style="text-align:center"><button class="btn" onclick="print()">🖨 Print / Save PDF</button></div></div></body></html>`);
+}));
+// ---------- 🏦 Accounts: closing balance of every cash / bank account + one timeline of money in and out ----------
+const accOK = u => isSuper(u) || can(u, 'billing') || can(u, 'pay_overview');
+const accEdit = u => isSuper(u) || can(u, 'billing');
+let ACC_READY = new Set();
+async function accInit() {
+  if (ACC_READY.has(coId())) return;
+  await q(`CREATE TABLE IF NOT EXISTS acc_entries (id SERIAL PRIMARY KEY, kind TEXT NOT NULL, amount NUMERIC(14,2) NOT NULL, account TEXT, to_account TEXT, entry_date DATE DEFAULT CURRENT_DATE,
+    party TEXT, note TEXT, mode TEXT, brand_id INT, by_name TEXT, created_at TIMESTAMPTZ DEFAULT now())`);
+  await q('ALTER TABLE bl_expenses ADD COLUMN IF NOT EXISTS account TEXT');
+  ACC_READY.add(coId());
+}
+const accOpen = async () => { try { return JSON.parse(((await q(`SELECT v FROM settings WHERE k='acc_open'`)).rows[0] || {}).v || '{}') || {}; } catch (e) { return {}; } };
+const ACC_SQL = `
+  SELECT 'svc' src, y.id, y.paid_on d, y.created_at at, y.amount amt, 'in' dir, COALESCE(y.mode, CASE WHEN y.bank ILIKE '%cash%' THEN 'Cash' ELSE 'Bank' END) mode, y.bank acc,
+    COALESCE(NULLIF(c.company,''), c.name) party, '#' || s.ticket_no ref, s.id ref_id, y.received_by who, s.brand_id br, y.note
+    FROM payments y JOIN services s ON s.id=y.service_id LEFT JOIN customers c ON c.id=s.customer_id WHERE y.approval<>'Rejected'
+  UNION ALL
+  SELECT 'bl', p.id, p.pay_date, p.created_at, p.amount, CASE WHEN d.type='purchase' THEN 'out' ELSE 'in' END, p.mode, p.account,
+    COALESCE(NULLIF(d.party->>'company',''), d.party->>'name'), d.no, d.id, p.by_name, d.brand_id, p.note
+    FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE COALESCE(p.note,'')<>'From the service ticket'
+  UNION ALL
+  SELECT 'exp', e.id, e.exp_date, e.created_at, e.amount, 'out', e.mode, e.account, COALESCE(NULLIF(e.paid_to,''), e.category), e.category, e.id, e.by_name, e.brand_id, e.note FROM bl_expenses e
+  UNION ALL
+  SELECT 'wc', w.id, w.paid_on, w.created_at, w.amount, CASE WHEN w.dir='vendor' THEN 'out' ELSE 'in' END, w.mode, w.account,
+    CASE WHEN w.dir='vendor' THEN COALESCE(NULLIF(v.company,''), v.name) ELSE COALESCE(NULLIF(cu.company,''), cu.name) END, CASE WHEN w.case_id IS NULL THEN 'W&S vendor' ELSE 'WS-' || w.case_id END, w.case_id, w.by_name, wc.brand_id, w.note
+    FROM wc_payments w LEFT JOIN wc_cases wc ON wc.id=w.case_id LEFT JOIN wc_vendors v ON v.id=w.vendor_id LEFT JOIN customers cu ON cu.id=wc.customer_id
+  UNION ALL
+  SELECT 'man', a.id, a.entry_date, a.created_at, a.amount, CASE WHEN a.kind='transfer' THEN 'out' ELSE a.kind END, COALESCE(a.mode, CASE WHEN a.kind='transfer' THEN 'Transfer' END), a.account,
+    CASE WHEN a.kind='transfer' THEN 'To ' || a.to_account ELSE a.party END, CASE WHEN a.kind='transfer' THEN 'Transfer' WHEN a.kind='in' THEN 'Money in' ELSE 'Money out' END, a.id, a.by_name, a.brand_id, a.note FROM acc_entries a
+  UNION ALL
+  SELECT 'man', a.id, a.entry_date, a.created_at, a.amount, 'in', 'Transfer', a.to_account, 'From ' || a.account, 'Transfer', a.id, a.by_name, a.brand_id, a.note FROM acc_entries a WHERE a.kind='transfer'`;
+app.get('/api/accounts', wrap(async (req, res) => {
+  if (!accOK(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  await accInit();
+  const today = await todayIST(), from = isDate(req.query.from) ? req.query.from : today.slice(0, 8) + '01', to = isDate(req.query.to) ? req.query.to : today;
+  const br = brQ(req) || (req.user.brand_id && !isSuper(req.user) ? +req.user.brand_id : 0);
+  const BW = br ? ` AND br=${+br}` : '';
+  // balance of every account (all time); opening balances count only for all branches
+  const open = br ? {} : await accOpen();
+  const sums = (await q(`SELECT acc, SUM(CASE WHEN dir='in' THEN amt ELSE -amt END) bal, SUM(CASE WHEN dir='in' THEN amt ELSE 0 END) inn, SUM(CASE WHEN dir='out' THEN amt ELSE 0 END) outt, COUNT(*)::int n FROM (${ACC_SQL}) t WHERE true${BW} GROUP BY acc`)).rows;
+  const names = [...new Set([...ST().BANKS, ...Object.keys(open)])], by = {};
+  sums.forEach(r => { by[r.acc || ''] = r; });
+  const kindOf = n => /cash/i.test(n) ? 'cash' : 'bank';
+  const accounts = names.map(n => { const r = by[n] || {}, o = +((open[n] || {}).amt || open[n] || 0) || 0; return { name: n, kind: kindOf(n), opening: br2(o), in: br2(+r.inn || 0), out: br2(+r.outt || 0), balance: br2(o + (+r.bal || 0)), n: r.n || 0 }; });
+  Object.keys(by).filter(k => !names.includes(k)).forEach(k => { const r = by[k]; if (!+r.bal && !r.n) return; accounts.push({ name: k || '', label: k || 'No account chosen', kind: k ? kindOf(k) : 'none', opening: 0, in: br2(+r.inn), out: br2(+r.outt), balance: br2(+r.bal), n: r.n, other: true }); });
+  // timeline for the chosen dates
+  const p = [from, to], w = [`d BETWEEN $1 AND $2`];
+  if (req.query.acc !== undefined && req.query.acc !== '') { p.push(req.query.acc === '-' ? '' : String(req.query.acc)); w.push(`COALESCE(acc,'')=$${p.length}`); }
+  if (['in', 'out'].includes(req.query.dir)) { p.push(req.query.dir); w.push(`dir=$${p.length}`); }
+  if (req.query.mode) { p.push(String(req.query.mode)); w.push(`mode=$${p.length}`); }
+  const qq = String(req.query.q || '').trim();
+  if (qq) { p.push('%' + qq + '%'); w.push(`(party ILIKE $${p.length} OR ref ILIKE $${p.length} OR note ILIKE $${p.length} OR acc ILIKE $${p.length} OR who ILIKE $${p.length} OR amt::text ILIKE $${p.length})`); }
+  const rows = (await q(`SELECT src, id, to_char(d,'YYYY-MM-DD') dd, at, amt, dir, mode, acc, party, ref, ref_id, who, br, note FROM (${ACC_SQL}) t WHERE ${w.join(' AND ')}${BW} ORDER BY t.d DESC, t.at DESC LIMIT 600`, p)).rows;
+  const tot = (await q(`SELECT COALESCE(SUM(amt) FILTER (WHERE dir='in' AND COALESCE(mode,'')<>'Transfer'),0) inn, COALESCE(SUM(amt) FILTER (WHERE dir='out' AND COALESCE(mode,'')<>'Transfer'),0) outt, COUNT(*)::int n FROM (${ACC_SQL}) t WHERE ${w.join(' AND ')}${BW}`, p)).rows[0];
+  // customers who still owe: "pay later" tickets and office bills not paid yet
+  const pending = (await q(`SELECT s.id, s.ticket_no, s.billing_type, s.bill_no, COALESCE(NULLIF(c.company,''), c.name) customer, t.name technician, s.work_done_on,
+    GREATEST(CASE WHEN s.bill_state='Billed' THEN COALESCE(s.bill_total,0) ELSE COALESCE(s.charges_applied,0) END - COALESCE(s.discount,0) - GREATEST(COALESCE((SELECT SUM(y.amount) FROM payments y WHERE y.service_id=s.id AND y.approval<>'Rejected'),0), COALESCE(s.amount_received,0) + COALESCE(s.bank_amount,0)),0) amount
+    FROM services s LEFT JOIN customers c ON c.id=s.customer_id LEFT JOIN users t ON t.id=s.technician_id
+    WHERE s.status='Awaiting Payment' AND (s.billing_type='Pay Later' OR s.bill_state='Billed')${br ? ` AND s.brand_id=${+br}` : ''} ORDER BY s.work_done_on DESC NULLS LAST LIMIT 100`)).rows;
+  res.set('Cache-Control', 'no-store').json({ from, to, today, accounts, total: br2(accounts.reduce((t, a) => t + a.balance, 0)), rows, received: br2(+tot.inn), gave: br2(+tot.outt), net: br2(+tot.inn - +tot.outt), count: tot.n,
+    pending, modes: [...new Set(['Cash', 'UPI', 'Bank', 'Cheque', 'Card', 'Transfer'])], edit: accEdit(req.user), super: isSuper(req.user), banks: ST().BANKS });
+}));
+// money in / out that is not a bill (owner deposit, salary, rent paid in cash…) and transfers between accounts (cash deposited in bank)
+app.post('/api/accounts/entry', wrap(async (req, res) => {
+  if (!accEdit(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  await accInit();
+  const b = req.body || {}, kind = ['in', 'out', 'transfer'].includes(b.kind) ? b.kind : null, amt = br2(+b.amount || 0);
+  if (!kind) return res.status(400).json({ error: 'Choose money in, money out or transfer' });
+  if (amt <= 0) return res.status(400).json({ error: 'Enter the amount' });
+  if (!ST().BANKS.includes(b.account)) return res.status(400).json({ error: kind === 'transfer' ? 'Choose the account the money goes out of' : 'Choose the account' });
+  if (kind === 'transfer' && (!ST().BANKS.includes(b.to_account) || b.to_account === b.account)) return res.status(400).json({ error: 'Choose a different account to move the money into' });
+  if (kind !== 'transfer' && !String(b.party || b.note || '').trim()) return res.status(400).json({ error: 'Write who it is from / to or a note' });
+  const br = req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : (+b.brand_id || null);
+  const r = (await q(`INSERT INTO acc_entries(kind,amount,account,to_account,entry_date,party,note,mode,brand_id,by_name) VALUES($1,$2,$3,$4,COALESCE($5::date,CURRENT_DATE),$6,$7,$8,$9,$10) RETURNING id`,
+    [kind, amt, b.account, kind === 'transfer' ? b.to_account : null, isDate(b.date) ? b.date : null, String(b.party || '').trim().slice(0, 120) || null, String(b.note || '').trim().slice(0, 300) || null, kind === 'transfer' ? 'Transfer' : (BL_MODES.includes(b.mode) ? b.mode : (/cash/i.test(b.account) ? 'Cash' : 'Bank')), br, req.user.name])).rows[0];
+  res.json({ ok: true, id: r.id });
+}));
+app.delete('/api/accounts/entry/:id', wrap(async (req, res) => {
+  if (!isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can delete' });
+  await accInit(); await q('DELETE FROM acc_entries WHERE id=$1', [+req.params.id]); res.json({ ok: true });
+}));
+// put an account on an older payment that was saved without one
+app.post('/api/accounts/set', wrap(async (req, res) => {
+  if (!accEdit(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  await accInit();
+  const b = req.body || {}, acc = ST().BANKS.includes(b.account) ? b.account : null, id = +b.id;
+  if (!acc) return res.status(400).json({ error: 'Choose the account' });
+  const T = { svc: ['payments', 'bank'], bl: ['bl_payments', 'account'], exp: ['bl_expenses', 'account'], wc: ['wc_payments', 'account'] }[b.src];
+  if (!T || !id) return res.status(400).json({ error: 'Not found' });
+  const r = await q(`UPDATE ${T[0]} SET ${T[1]}=$2 WHERE id=$1 AND COALESCE(${T[1]},'')=''`, [id, acc]);
+  if (!r.rowCount) return res.status(400).json({ error: 'This payment already has an account' });
+  res.json({ ok: true });
+}));
+// opening balance of each account (money already there when you started using the CRM)
+app.put('/api/accounts/opening', superOnly, wrap(async (req, res) => {
+  const b = (req.body || {}).opening || {}, o = {};
+  for (const n of ST().BANKS) if (b[n] !== undefined && b[n] !== '') o[n] = { amt: br2(+b[n] || 0) };
+  await q(`INSERT INTO settings(k,v) VALUES('acc_open',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(o)]); res.json({ ok: true });
+}));
 app.get('/api/payments/overview', wrap(async (req, res) => {
   if (!(can(req.user, 'pay_overview') || (can(req.user, 'dashboard') && can(req.user, 'view_charges')))) return res.status(403).json({ error: 'Not allowed' });
   const today = await todayIST(), date = isDate(req.query.date) ? req.query.date : today;
@@ -2565,8 +2908,9 @@ async function chatPost(u, c, b) {
   else if (c.kind === 'lead') await notifyChat(others.filter(x => !(S[x] && S[x].here)), `💬 ${u.name} · ${c.name}`, pv, c.id, true, 'leadchat:' + c.lead_id);
   else if (c.kind === 'dm') await notifyChat(others.filter(x => !(S[x] && S[x].here)), `💬 ${u.name}`, pv, c.id, true);
   else {
-    await notifyChat(tagged.filter(x => !(S[x] && S[x].here)), `📣 ${u.name} tagged you · ${gname}`, pv, c.id, true);
-    await notifyChat(rest, `💬 ${gname}`, `${u.name}: ${pv}`, c.id, false);
+    const lk = c.kind === 'service' && c.service_id ? 'svcchat:' + c.service_id : undefined;
+    await notifyChat(tagged.filter(x => !(S[x] && S[x].here)), `📣 ${u.name} tagged you · ${gname}`, pv, c.id, true, lk);
+    await notifyChat(rest, `💬 ${gname}`, `${u.name}: ${pv}`, c.id, false, lk);
   }
   if (c.kind === 'lead') { await q('UPDATE leads SET last_contact=now(), updated_at=now() WHERE id=$1', [c.lead_id]).catch(() => {}); if (kind === 'voice') await leadLog(c.lead_id, u.name, `🎙 Voice message (${dur}s)`).catch(() => {}); }
   return { id: r.id, created_at: r.created_at };
@@ -5415,8 +5759,10 @@ app.get('/api/bl/expenses', blBuy, wrap(async (req, res) => {
 }));
 app.post('/api/bl/expenses', blBuy, wrap(async (req, res) => {
   const b = req.body || {}, amt = br2(+b.amount || 0); if (amt <= 0) return res.status(400).json({ error: 'Enter the amount' });
+  await q('ALTER TABLE bl_expenses ADD COLUMN IF NOT EXISTS account TEXT').catch(() => {});
   const r = (await q(`INSERT INTO bl_expenses(brand_id,category,amount,tax,exp_date,mode,paid_to,note,by_name) VALUES($1,$2,$3,$4,COALESCE($5::date,CURRENT_DATE),$6,$7,$8,$9) RETURNING id`,
     [blUserBrand(req.user, b.brand_id) || await blDefBrand(req.user), String(b.category || 'Other').slice(0, 60), amt, br2(+b.tax || 0), /^\d{4}-\d{2}-\d{2}$/.test(b.exp_date) ? b.exp_date : null, BL_MODES.includes(b.mode) ? b.mode : 'Cash', String(b.paid_to || '').slice(0, 120) || null, String(b.note || '').slice(0, 500) || null, req.user.name])).rows[0];
+  if (ST().BANKS.includes(b.account)) await q('UPDATE bl_expenses SET account=$2 WHERE id=$1', [r.id, b.account]);
   res.json({ ok: true, id: r.id });
 }));
 app.delete('/api/bl/expenses/:id', blBuy, wrap(async (req, res) => { await q('DELETE FROM bl_expenses WHERE id=$1', [+req.params.id]); res.json({ ok: true }); }));

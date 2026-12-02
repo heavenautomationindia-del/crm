@@ -567,6 +567,33 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 60 — Cash & bank balances, Work form with signed bill, Pay later, notification fixes
+
+**Payments (🏦 Accounts & timeline)**
+- Cards on top: **Total available funds** and the **closing balance of every cash / bank account** (opening + money in − money out). Tap a card to see only that account.
+- One timeline of every payment in and out — service tickets, invoices, purchases, expenses, Warranty & Service, money in / out and transfers — with mode, linked ticket / bill, party, date & time, account and who entered it. Search, Today / This week / This month / Last month / This year / Custom, Received / Paid out, CSV export.
+- Footer: **Net balance · You received · You gave** (transfers between accounts are not counted).
+- **＋ Money in**, **− Money out**, **⇄ Transfer** (e.g. petty cash deposited in the bank), **⚙ Opening balances** (Super Admin).
+- Older payments saved without an account show **Set account**. Expenses now ask **From account**. Office-bill payments in cash now ask which cash account.
+- **⏳ Amount pending from customers** — pay-later tickets and unpaid office bills; tap to open.
+- The old daily screen is still there as **🔧 Service collections**.
+
+**Work form (materials) on service tickets**
+- New service → **🧰 Work form**: search the product list or add a new product (optionally saved to the product list), with qty, rate and details. Also **＋ Add materials** later inside the ticket. Stock goes down when material is given.
+- Engineer (Mark pending / Work done): marks **how much was used** of each item (− / ＋). **＋ Need extra material / bought on site** → admin gets a notification and adds it (link to a product, rate, "bought on site" keeps stock right) → it appears in the engineer's list.
+- **✍ Sign & generate bill**: engineer signature + customer signature → **work bill** with company, customer details, date & time, materials used, service charge, total, payment (Free / Paid / Pay later), unused material and both signatures. Print / Save PDF.
+- Unused material shows as **📦 Material not submitted to admin** — on the engineer's My Jobs, at the top of the ticket and on the Services page. Admin taps **✓ Material received** (checks the qty) → back into stock (anything missing counts as used).
+
+**Pay later**
+- Engineer can finish with **🕒 Pay later** (and an optional service charge). The job leaves the engineer; the office sees it under Amount pending. When the customer pays, the office enters the amount, mode and account → ticket closes. Or **close as free**.
+
+**Notification fixes**
+- Phone alerts now open the exact place (lead, warranty case, project, note, ticket chat…). Before, many opened only the CRM home.
+- Tapping an alert while the app is open but asleep now reloads straight to that place if the app does not answer.
+- Profile / Companies alerts no longer open Attendance. Ticket-chat alerts open the ticket at its chat.
+- Chat alerts on phones wait for the chat list before opening the conversation (before: sometimes an empty screen).
+- The "🆕 new items" panel no longer covers pop-up buttons.
+
 ## Version 59 — New items highlighted until opened, ticket chat above WhatsApp
 
 - Menu numbers (Leads, Services, Billing, Warranty & Service, Projects) no longer disappear just by opening the screen. Each new item is **highlighted in yellow with a red NEW tag** in the list, and the number **goes down by one** each time you open one of them.
