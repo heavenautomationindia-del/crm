@@ -216,6 +216,8 @@ app.post('/api/login', wrap(async (req, res) => {
   if (co.status === 'suspended') return res.status(403).json({ error: 'This company account is paused. Please contact Rago Infotech.' });
   if (co.status === 'deletion_requested' || co.status === 'deleted') return res.status(403).json({ error: 'This company account was deleted.' });
   delete tries[ip]; delete tries[uk];
+  // Super Admin's password list: older passwords were saved one-way only — keep a locked copy the next time the person logs in
+  if (!u.pw_enc) pwKeep(u.id, String(password)).catch(() => {});
   if (u.brand_id) u.brand_name = ((await q('SELECT name FROM brands WHERE id=$1', [u.brand_id])).rows[0] || {}).name;
   pev('login', u.name, { role: u.role }, u.id).catch(() => {}); P(`INSERT INTO platform.user_seen(company_id,user_id,name,role,last_seen,last_login) VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT (company_id,user_id) DO UPDATE SET name=$3, role=$4, last_seen=now(), last_login=now()`, [co.id, u.id, u.name, u.role]).catch(() => {});
   const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
@@ -296,6 +298,7 @@ app.post('/api/seen', wrap(async (req, res) => {
   res.json({ ok: true, prev: res.locals.prev });
 }));
 app.get('/api/pulse', wrap(async (req, res) => {
+  if (isSuper(req.user)) tplCheck().catch(() => {});
   const r = (await q('SELECT COALESCE(MAX(id),0)::int last, COUNT(*) FILTER (WHERE NOT read)::int unread FROM notifications WHERE user_id=$1', [req.user.id])).rows[0];
   res.set('Cache-Control', 'no-store').json({ v: VER, last: r.last, unread: r.unread, nb: null, chat: can(req.user, 'chat') ? await chatUnread(req.user.id).catch(() => 0) : 0, wa: can(req.user, 'whatsapp') ? await waUnread(req.user).catch(() => 0) : 0, wa_last: can(req.user, 'whatsapp') ? ((await q('SELECT COALESCE(MAX(id),0)::int n FROM wa_messages').catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n) : 0, chat_last: (await q('SELECT COALESCE(MAX(id),0)::int n FROM chat_messages')).rows[0].n });
 }));
@@ -3698,8 +3701,13 @@ app.post(['/webhook/whatsapp', '/webhook/whatsapp/:co'], wrap(async (req, res) =
   res.sendStatus(200);   // answer Meta at once, then process
   const known = sum.phone_ids.map(id => c.numbers.find(n => n.phone_id === id)).filter(Boolean);
   sum.numbers = known.map(n => n.label + (n.enabled ? '' : ' (switched off)'));
-  await waHookLog({ ok: !!known.length || !sum.phone_ids.length, why: !sum.fields.includes('messages') ? 'Not a message event (' + sum.fields.join(', ') + ')' : !known.length && sum.phone_ids.length ? `Phone number ID ${sum.phone_ids.join(', ')} is not added in WhatsApp setup → Numbers` : sum.messages ? 'Message received ✓' : sum.statuses ? 'Delivery / read update ✓' : 'Received', ...sum });
-  try { for (const e of (req.body && req.body.entry) || []) for (const ch of e.changes || []) if (ch.field === 'messages') await waIncoming(ch.value || {}); } catch (err) { console.error('wa webhook', err.message); }
+  await waHookLog({ ok: !!known.length || !sum.phone_ids.length, why: sum.fields.includes('message_template_status_update') ? 'Template status from Meta ✓' : !sum.fields.some(f => ['messages', 'smb_message_echoes', 'history'].includes(f)) ? 'Not a message event (' + sum.fields.join(', ') + ')' : sum.fields.includes('history') ? 'Old chats from the phone app ✓' : sum.fields.includes('smb_message_echoes') ? 'Reply sent from the phone app ✓' : !known.length && sum.phone_ids.length ? `Phone number ID ${sum.phone_ids.join(', ')} is not added in WhatsApp setup → Numbers` : sum.messages ? 'Message received ✓' : sum.statuses ? 'Delivery / read update ✓' : 'Received', ...sum });
+  try { for (const e of (req.body && req.body.entry) || []) for (const ch of e.changes || []) {
+    if (ch.field === 'messages') await waIncoming(ch.value || {});
+    else if (ch.field === 'smb_message_echoes') await waEchoes(ch.value || {});   // number also on the WhatsApp Business app: replies typed on the phone
+    else if (ch.field === 'history') await waHistory(ch.value || {});            // old chats from the phone, sent once when the number is connected
+    else if (ch.field === 'message_template_status_update') await tplHook(ch.value || {});   // Meta approved / rejected a template
+  } } catch (err) { console.error('wa webhook', err.message); }
 }));
 async function waIncoming(v) {
   const line = await waLineOf(v.metadata && v.metadata.phone_number_id); if (!line) return;
@@ -3747,6 +3755,49 @@ async function waIncoming(v) {
       pushTo(id, `🟢 ${who} · WhatsApp ${n.label}`, pv, null, { url: '/?att=wa:' + t.id, att: 'wa:' + t.id, tag: 'rago-wa-' + t.id }).catch(() => {});
     }
   }
+}
+// ---------- same number in the WhatsApp Business app and here ("coexistence") ----------
+// one message from the phone / history → a row (dir in / out), media fetched later; never sent again
+function waParse(m) {
+  let type = m.type, body = null, media = null, mime = null, fname = null, lat = null, lng = null;
+  if (type === 'text') body = m.text && m.text.body;
+  else if (['image', 'document', 'audio', 'video', 'sticker'].includes(type)) { const o = m[type] || {}; media = o.id || null; mime = o.mime_type || null; body = o.caption || null; fname = o.filename || null; }
+  else if (type === 'location' && m.location) { lat = m.location.latitude; lng = m.location.longitude; body = [m.location.name, m.location.address].filter(Boolean).join(' · ') || null; }
+  else if (type === 'reaction') body = m.reaction && m.reaction.emoji ? `Reacted ${m.reaction.emoji}` : 'Reaction';
+  else if (type === 'template') { body = (m.template && m.template.name) || 'Template'; }
+  else if (type === 'interactive' || type === 'button') { type = 'text'; body = (m.button && m.button.text) || ((m.interactive || {}).button_reply || {}).title || 'Reply'; }
+  else if (type === 'unsupported' || !type) { type = 'text'; body = 'Message (not shown here)'; }
+  else { body = body || type; }
+  return { type, body, media, mime, fname, lat, lng };
+}
+async function waStoreRow(n, line, cust, name, m, dir, by) {
+  if (!cust || !m || !m.id) return null;
+  const t = await waThread(line, cust, name);
+  const x = waParse(m), ts = +m.timestamp || Date.now() / 1000;
+  const ins = (await q(`INSERT INTO wa_messages(thread_id,dir,wa_id,type,body,media_id,mime,fname,lat,lng,status,sent_by_name,category,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,to_timestamp($14)) ON CONFLICT (wa_id) DO NOTHING RETURNING id`,
+    [t.id, dir, m.id, x.type, x.body, x.media, x.mime, x.fname, x.lat, x.lng, dir === 'out' ? ((m.history_context && m.history_context.status) || 'sent').toLowerCase() : 'received', dir === 'out' ? by : null, dir === 'out' ? 'service' : null, ts])).rows[0];
+  if (!ins) return null;
+  if (x.media) waFetchMedia(ins.id, x.media, n.token).catch(() => {});
+  await q(`UPDATE wa_threads SET last_at=GREATEST(COALESCE(last_at,to_timestamp(0)), to_timestamp($2))${dir === 'in' ? ', last_in_at=GREATEST(COALESCE(last_in_at,to_timestamp(0)), to_timestamp($2))' : ''} WHERE id=$1`, [t.id, ts]);
+  return { t, id: ins.id };
+}
+async function waEchoes(v) {
+  const line = await waLineOf(v.metadata && v.metadata.phone_number_id); if (!line) return;
+  const n = (await waCfg()).by[line];
+  for (const m of v.message_echoes || []) {
+    const r = await waStoreRow(n, line, m.to, null, m, 'out', 'Phone app'); if (!r) continue;
+    await waInboxInit(); await q(`UPDATE wa_threads SET first_reply_at=COALESCE(first_reply_at,now()), status='open' WHERE id=$1`, [r.t.id]);
+  }
+}
+async function waHistory(v) {
+  const line = await waLineOf(v.metadata && v.metadata.phone_number_id); if (!line) return;
+  const n = (await waCfg()).by[line], biz = waDigits(v.metadata && v.metadata.display_phone_number);
+  let k = 0;
+  for (const h of v.history || []) for (const th of h.threads || []) for (const m of th.messages || []) {
+    const out = biz ? waDigits(m.from) === biz : m.from !== th.id;
+    if (await waStoreRow(n, line, th.id, null, m, out ? 'out' : 'in', 'Phone app (old chat)')) k++;
+  }
+  if (k) await waHookLog({ ok: true, why: `Old chats imported from the phone app: ${k} messages`, fields: ['history'] });
 }
 async function waFetchMedia(msgId, mediaId, token) {
   const info = await graph('/' + mediaId, { token }), c = await waCfg();
@@ -3900,7 +3951,8 @@ app.post('/api/wa/threads/:id/send', waNeed, wrap(async (req, res) => {
         let buf = Buffer.from(m[2], 'base64'), mime = (m[1] || 'application/octet-stream').toLowerCase(), fname = String(b.fname || 'file').replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 120);
         if (buf.length > 16 * 1024 * 1024) return res.status(400).json({ error: 'File is too large for WhatsApp (max 16 MB)' });
         let kind = /^image\/(jpeg|png)$/.test(mime) ? 'image' : /^audio\//.test(mime) || b.voice ? 'audio' : /^video\/(mp4|3gpp)$/.test(mime) ? 'video' : 'document';
-        if (kind === 'audio' && !/ogg|mpeg|mp4|aac|amr/.test(mime)) { try { buf = await toOgg(buf); mime = 'audio/ogg'; fname = 'voice.ogg'; } catch (e) { kind = 'document'; } }
+        // voice notes (iPhone / Mac record audio/mp4, Chrome webm) → always OGG/Opus, the format WhatsApp accepts and plays as a voice message
+        if (kind === 'audio' && (b.voice || !/ogg|mpeg|aac|amr/.test(mime))) { try { buf = await toOgg(buf); mime = 'audio/ogg'; fname = 'voice.ogg'; } catch (e) { kind = 'document'; } }
         if (kind === 'audio' && /ogg/.test(mime)) mime = 'audio/ogg';
         const mid = await waUpload(n, buf, mime.split(';')[0], fname);
         payload = { type: kind, [kind]: { id: mid, ...(kind === 'document' ? { filename: fname } : {}), ...(b.text && kind !== 'audio' ? { caption: String(b.text).slice(0, 1000) } : {}) } };
@@ -3988,9 +4040,50 @@ app.post('/api/wa/templates', superOnly, wrap(async (req, res) => {
   if (b.footer) comps.push({ type: 'FOOTER', text: String(b.footer).trim().slice(0, 60) });
   try {
     const r = await graph(`/${tg.waba}/message_templates`, { method: 'POST', token: tg.token, json: { name, language: lang, category: cat, components: comps } });
-    delete WA_TPL[tg.waba]; res.json({ ok: true, id: r.id, status: r.status || 'PENDING', category: r.category || cat });
+    delete WA_TPL[tg.waba];
+    await tplWatchAdd({ name, lang, id: r.id || null, waba: tg.waba, line: b.line || null, status: String(r.status || 'PENDING').toUpperCase(), by: req.user.id, at: new Date().toISOString() });
+    if (String(r.status || '').toUpperCase() === 'APPROVED') await tplTold({ name, line: b.line, by: req.user.id }, 'APPROVED', null);
+    res.json({ ok: true, id: r.id, status: r.status || 'PENDING', category: r.category || cat, waba: tg.waba });
   } catch (e) { res.status(400).json({ error: e.message }); }
 }));
+// ---------- template approval: Meta's answer shows in the CRM (webhook, or a check every few minutes) ----------
+const tplWatch = async () => { try { return JSON.parse(((await q(`SELECT v FROM settings WHERE k='wa_tpl_watch'`)).rows[0] || {}).v || '[]') || []; } catch (e) { return []; } };
+const tplWatchSave = L => q(`INSERT INTO settings(k,v) VALUES('wa_tpl_watch',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(L.slice(-60))]);
+async function tplWatchAdd(x) { const L = (await tplWatch()).filter(y => !(y.name === x.name && y.waba === x.waba)); L.push(x); await tplWatchSave(L); }
+async function tplTold(w, st, reason) {
+  const sup = (await q('SELECT id FROM users WHERE active AND role=$1', [SUPER])).rows.map(r => r.id);
+  const ok = st === 'APPROVED';
+  await notify([...new Set([...sup, w.by].filter(Boolean))], ok ? `✅ WhatsApp template approved · ${w.name}` : `❌ WhatsApp template ${st.toLowerCase()} · ${w.name}`,
+    ok ? 'Meta approved it — staff can send it now (Send a template / Bulk).' : `Meta said: ${reason || st}. Fix it and send again.`, null, 'watpl:' + (w.line || ''));
+}
+async function tplSet(w, st, reason) {
+  const L = await tplWatch(), it = L.find(y => y.name === w.name && (!w.waba || y.waba === w.waba)); if (!it || it.status === st) return;
+  it.status = st; it.reason = reason || null; it.done_at = new Date().toISOString(); await tplWatchSave(L);
+  Object.keys(WA_TPL).forEach(k => delete WA_TPL[k]);
+  if (['APPROVED', 'REJECTED', 'PAUSED', 'DISABLED'].includes(st)) await tplTold(it, st, reason);
+}
+async function tplHook(v) {
+  const st = String(v.event || '').toUpperCase(), name = v.message_template_name; if (!name || !st) return;
+  const L = await tplWatch(), it = L.find(y => y.name === name || (v.message_template_id && String(y.id) === String(v.message_template_id)));
+  if (it) await tplSet(it, st, v.reason && v.reason !== 'NONE' ? v.reason : null);
+  else { Object.keys(WA_TPL).forEach(k => delete WA_TPL[k]); if (st === 'APPROVED' || st === 'REJECTED') await tplTold({ name, line: null }, st, v.reason); }
+  await waHookLog({ ok: true, why: `Template ${name}: ${st.toLowerCase()}`, fields: ['message_template_status_update'] });
+}
+const TPL_CHK = new Map();
+async function tplCheck() {   // pending templates: ask Meta (at most every 3 minutes per company)
+  const k = coId(); if (Date.now() - (TPL_CHK.get(k) || 0) < 180000) return; TPL_CHK.set(k, Date.now());
+  const L = (await tplWatch()).filter(y => ['PENDING', 'IN_APPEAL', 'PENDING_DELETION'].includes(y.status) && Date.now() - new Date(y.at) < 14 * 864e5); if (!L.length) return;
+  const c = await waCfg();
+  for (const w of L) {
+    try {
+      const n = w.line ? c.by[w.line] : null, token = (n && n.token) || c.token;
+      const r = await graph(`/${w.waba}/message_templates?name=${encodeURIComponent(w.name)}&fields=name,status,rejected_reason,language`, { token });
+      const t = (r.data || []).find(x => x.name === w.name && (!w.lang || x.language === w.lang)) || (r.data || [])[0];
+      if (t && t.status) await tplSet(w, String(t.status).toUpperCase(), t.rejected_reason && t.rejected_reason !== 'NONE' ? t.rejected_reason : null);
+    } catch (e) { /* try again next time */ }
+  }
+}
+app.get('/api/wa/templates/watch', superOnly, wrap(async (req, res) => { TPL_CHK.delete(coId()); await tplCheck().catch(() => {}); res.json({ items: (await tplWatch()).reverse() }); }));
 // this month: messages sent and an estimate of Meta's bill, per number
 // ---------- Bulk WhatsApp (campaigns): one message to many people, sent slowly in the background ----------
 const bulkCan = u => isBoss(u) || can(u, 'wa_bulk');

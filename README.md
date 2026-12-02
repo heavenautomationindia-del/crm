@@ -567,6 +567,13 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 65 — WhatsApp: template approval in the CRM, phone app + CRM on one number, voice fix
+
+- **Template approval shows in the CRM**: after "Send to Meta for approval", Meta's answer comes back — **✅ approved** or **❌ rejected with Meta's reason** — as a 🔔 notification (tap → Templates) and in **Templates → 📬 Sent for approval from the CRM**. Works by Meta's template webhook (subscribe **message_template_status_update** in Meta → WhatsApp → Configuration → Webhook fields) and, if that is off, the CRM asks Meta every few minutes while the Super Admin is online.
+- **Same number in the WhatsApp Business app and the CRM** (Meta "coexistence"): replies typed on the phone show in the CRM chat as **"Phone app"** (subscribe **smb_message_echoes**), and the **old chats** Meta sends when the number is connected are imported (subscribe **history**). Repeats are ignored.
+- **Voice messages from iPhone / Mac** (recorded as audio/mp4) failed with "Media upload error" — every voice note is now converted to WhatsApp's own voice format (OGG) before sending.
+- Super Admin password list: an older password (saved one-way) now appears after that person logs in once.
+
 ## Version 64 — WhatsApp team inbox (like Rago Team Inbox)
 
 Same numbers and chats as before (G Media connected; add Heaven the same way in WhatsApp → ⚙ Setup → Numbers). New in the WhatsApp page:
