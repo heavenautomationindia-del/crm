@@ -567,6 +567,11 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 66 — WhatsApp: staff see their own chats, voice messages fixed
+
+- **Which chats staff see** (WhatsApp → ⚙ Setup → Team inbox): **⭐ Their own chats + new unassigned ones** (new default, best for business) · Only chats assigned to them · All chats of their branch number. Super Admin and Admins always see all. Applies to the list, unread numbers, phone alerts and opening a chat by link.
+- **Voice messages**: every recording (Chrome OGG/WebM, iPhone/Mac MP4) is re-made as a clean WhatsApp voice file before sending — fixes "Media upload error … application/octet-stream".
+
 ## Version 65 — WhatsApp: template approval in the CRM, phone app + CRM on one number, voice fix
 
 - **Template approval shows in the CRM**: after "Send to Meta for approval", Meta's answer comes back — **✅ approved** or **❌ rejected with Meta's reason** — as a 🔔 notification (tap → Templates) and in **Templates → 📬 Sent for approval from the CRM**. Works by Meta's template webhook (subscribe **message_template_status_update** in Meta → WhatsApp → Configuration → Webhook fields) and, if that is off, the CRM asks Meta every few minutes while the Super Admin is online.

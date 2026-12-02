@@ -3674,6 +3674,7 @@ async function waThread(line, phone, name) {
 async function waTh(req, res) {
   const t = (await q('SELECT * FROM wa_threads WHERE id=$1', [req.params.id])).rows[0]; if (!t) { res.status(404).json({ error: 'Not found' }); return null; }
   const n = (await waCfg()).by[t.line]; if (!waSees(req.user, n)) { res.status(403).json({ error: 'This chat is on another brand’s WhatsApp number' }); return null; }
+  if (!(await waVisOK(req.user, t))) { res.status(403).json({ error: 'This chat is given to another person — ask the admin to assign it to you' }); return null; }
   t.num = n; return t;
 }
 const waUsers = async n => (await q(`SELECT id, role, brand_id FROM users WHERE active AND (role=$1 OR 'whatsapp'=ANY(permissions))`, [SUPER])).rows.filter(u => waSees(u, n)).map(r => r.id);
@@ -3750,7 +3751,10 @@ async function waIncoming(v) {
     }
     if (!n.enabled) continue;   // switched-off number: message kept, nobody disturbed
     const who = names[m.from] || t.name || '+' + waDigits(m.from), pv = waText({ type, body, fname }).slice(0, 120);
+    const vis = await waVis(); let tAssign = null; if (vis !== 'all') { await waInboxInit(); tAssign = ((await q('SELECT assigned_to FROM wa_threads WHERE id=$1', [t.id])).rows[0] || {}).assigned_to || null; }
+    const staffSee = async uid => { if (vis === 'all') return true; const u = (await q('SELECT id, role FROM users WHERE id=$1', [uid])).rows[0]; return !u || waBossWA(u) || tAssign === uid || (vis === 'mine_new' && !tAssign); };
     for (const id of await waUsers(n)) {
+      if (!(await staffSee(id))) continue;
       if (isNewLead) await q('INSERT INTO notifications(user_id,title,body,link) VALUES($1,$2,$3,$4)', [id, '🟢 New WhatsApp lead · ' + n.label, `${who}: ${pv}`, 'wa:' + t.id]);
       pushTo(id, `🟢 ${who} · WhatsApp ${n.label}`, pv, null, { url: '/?att=wa:' + t.id, att: 'wa:' + t.id, tag: 'rago-wa-' + t.id }).catch(() => {});
     }
@@ -3823,6 +3827,7 @@ app.get('/api/wa/threads', waNeed, wrap(async (req, res) => {
   const p = [req.user.id, keys], w = [`t.line = ANY($2::text[])`];
   if (req.query.line && keys.includes(String(req.query.line))) { p.push(String(req.query.line)); w.push(`t.line=$${p.length}`); }
   if (req.query.q) { p.push('%' + String(req.query.q).slice(0, 60) + '%'); w.push(`(t.name ILIKE $${p.length} OR t.wa_phone ILIKE $${p.length} OR l.name ILIKE $${p.length} OR c.name ILIKE $${p.length} OR c.company ILIKE $${p.length} OR l.company ILIKE $${p.length})`); }
+  await waInboxInit(); { const vs = await waVisSQL(req.user, '$1'); if (vs) w.push(vs); }
   // tab counts (same number / search filters, before the tab and label filters)
   const base = 'FROM wa_threads t LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN customers c ON c.id=t.customer_id WHERE ' + w.join(' AND ');
   const tc = (await q(`SELECT COUNT(*) FILTER (WHERE ${WA_TAB.new})::int "new", COUNT(*) FILTER (WHERE ${WA_TAB.open})::int open, COUNT(*) FILTER (WHERE ${WA_TAB.mine})::int mine,
@@ -3834,7 +3839,8 @@ app.get('/api/wa/threads', waNeed, wrap(async (req, res) => {
       (SELECT row_to_json(x) FROM (SELECT dir, type, body, fname, template, status, created_at FROM wa_messages m WHERE m.thread_id=t.id AND m.dir<>'note' ORDER BY m.id DESC LIMIT 1) x) last
     FROM wa_threads t LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN customers c ON c.id=t.customer_id LEFT JOIN wa_reads r ON r.thread_id=t.id AND r.user_id=$1 LEFT JOIN users au ON au.id=t.assigned_to
     WHERE ${w.join(' AND ')} ORDER BY t.last_at DESC LIMIT 300`, p)).rows;
-  const counts = (await q(`SELECT t.line, COUNT(*)::int n FROM wa_threads t JOIN wa_messages m ON m.thread_id=t.id AND m.dir='in' LEFT JOIN wa_reads r ON r.thread_id=t.id AND r.user_id=$1 WHERE m.id>COALESCE(r.last_read,0) AND t.line = ANY($2::text[]) GROUP BY t.line`, [req.user.id, keys])).rows;
+  const vsc = await waVisSQL(req.user, '$1');
+  const counts = (await q(`SELECT t.line, COUNT(*)::int n FROM wa_threads t JOIN wa_messages m ON m.thread_id=t.id AND m.dir='in' LEFT JOIN wa_reads r ON r.thread_id=t.id AND r.user_id=$1 WHERE m.id>COALESCE(r.last_read,0) AND t.line = ANY($2::text[])${vsc ? ' AND ' + vsc : ''} GROUP BY t.line`, [req.user.id, keys])).rows;
   const un = {}; counts.forEach(x => { un[x.line] = x.n; });
   res.set('Cache-Control', 'no-store').json({ unread: un, tabs: tc, items: rows.map(t => ({ ...t, open: waOpen(t), title: t.lead_name || t.cust_name || t.name || '+' + t.wa_phone, preview: t.last ? (t.last.dir === 'out' ? 'You: ' : '') + waText(t.last) : '' })) });
 }));
@@ -3858,8 +3864,8 @@ app.post('/api/wa/threads/:id/read', waNeed, wrap(async (req, res) => {
   if (lastIn && waReady(n) && req.body && req.body.seen !== false) graph(`/${n.phone_id}/messages`, { method: 'POST', token: n.token, json: { messaging_product: 'whatsapp', status: 'read', message_id: lastIn.wa_id } }).catch(() => {});
   res.json({ ok: true, unread: await waUnread(req.user) });
 }));
-const waUnread = async u => { const keys = (await waMine(u)).map(n => n.key); if (!keys.length) return 0;
-  return (await q(`SELECT COUNT(*)::int n FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id LEFT JOIN wa_reads r ON r.thread_id=t.id AND r.user_id=$1 WHERE m.dir='in' AND m.id>COALESCE(r.last_read,0) AND t.line = ANY($2::text[])`, [u.id, keys])).rows[0].n; };
+const waUnread = async u => { const keys = (await waMine(u)).map(n => n.key); if (!keys.length) return 0; await waInboxInit(); const vs = await waVisSQL(u, '$1');
+  return (await q(`SELECT COUNT(*)::int n FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id LEFT JOIN wa_reads r ON r.thread_id=t.id AND r.user_id=$1 WHERE m.dir='in' AND m.id>COALESCE(r.last_read,0) AND t.line = ANY($2::text[])${vs ? ' AND ' + vs : ''}`, [u.id, keys])).rows[0].n; };
 // open (or make) a chat for a lead / customer / ticket / phone. Picks the number of the same brand and purpose
 // (lead → Sales, ticket / customer → Service); when more than one could fit, answers { choose } so the app asks.
 app.post('/api/wa/open', waNeed, wrap(async (req, res) => {
@@ -3924,12 +3930,16 @@ async function waUpload(n, buf, mime, fname) {
   return (await graph(`/${n.phone_id}/media`, { method: 'POST', body: fd, token: n.token })).id;
 }
 // Chrome records voice as WebM — WhatsApp needs OGG/Opus, so convert (ffmpeg comes with the app)
-function toOgg(buf) {
+function toOgg(buf) {   // via temp files: works for every browser recording (Chrome ogg/webm, iPhone/Mac mp4 with the index at the end)
   return new Promise((ok, no) => {
     let ff; try { ff = require('ffmpeg-static'); } catch (e) { return no(new Error('no ffmpeg')); }
-    const p = require('child_process').spawn(ff, ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-vn', '-c:a', 'libopus', '-b:a', '32k', '-ac', '1', '-ar', '48000', '-f', 'ogg', 'pipe:1']);
-    const out = []; p.stdout.on('data', d => out.push(d)); p.on('error', no); p.on('close', code => code === 0 && out.length ? ok(Buffer.concat(out)) : no(new Error('convert failed')));
-    p.stdin.on('error', () => {}); p.stdin.end(buf);
+    const fs = require('fs'), os = require('os'), path = require('path'), id = crypto.randomBytes(6).toString('hex'), inF = path.join(os.tmpdir(), `rv-${id}.in`), outF = path.join(os.tmpdir(), `rv-${id}.ogg`);
+    const clean = () => { for (const f of [inF, outF]) fs.unlink(f, () => {}); };
+    try { fs.writeFileSync(inF, buf); } catch (e) { return no(e); }
+    const p = require('child_process').spawn(ff, ['-hide_banner', '-loglevel', 'error', '-y', '-i', inF, '-vn', '-map_metadata', '-1', '-c:a', 'libopus', '-b:a', '32k', '-ac', '1', '-ar', '48000', '-application', 'voip', outF]);
+    const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch (e) {} }, 60000);
+    p.on('error', e => { clearTimeout(t); clean(); no(e); });
+    p.on('close', code => { clearTimeout(t); let out = null; try { out = code === 0 ? fs.readFileSync(outF) : null; } catch (e) {} clean(); out && out.length > 100 ? ok(out) : no(new Error('convert failed')); });
   });
 }
 app.post('/api/wa/threads/:id/send', waNeed, wrap(async (req, res) => {
@@ -4330,6 +4340,17 @@ app.delete('/api/wa/numbers/:id', superOnly, wrap(async (req, res) => {
   if (n) return res.status(400).json({ error: `This number has ${n} chat${n > 1 ? 's' : ''} — switch it off instead, so the history stays` });
   await q('DELETE FROM wa_numbers WHERE id=$1', [old.id]); await waCfg(true); res.json({ ok: true });
 }));
+// who sees which chat: Super Admin & admins all; staff → all (default) / their own + unassigned / only their own
+const waBossWA = u => isSuper(u) || u.role === 'Admin';
+const waVis = async () => { const v = ((await q(`SELECT v FROM settings WHERE k='wa_vis'`).catch(() => ({ rows: [] }))).rows[0] || {}).v; return ['all', 'mine_new', 'mine'].includes(v) ? v : 'mine_new'; };   // default: own chats + new unassigned (best for business)
+async function waVisSQL(u, uidParam) { if (waBossWA(u)) return null; const v = await waVis(); if (v === 'all') return null;
+  return v === 'mine' ? `t.assigned_to=${uidParam}` : `(t.assigned_to=${uidParam} OR t.assigned_to IS NULL)`; }
+async function waVisOK(u, t) { if (waBossWA(u)) return true; const v = await waVis(); if (v === 'all') return true; await waInboxInit();
+  const a = t.assigned_to === undefined ? ((await q('SELECT assigned_to FROM wa_threads WHERE id=$1', [t.id])).rows[0] || {}).assigned_to : t.assigned_to;
+  return a === u.id || (v === 'mine_new' && !a); }
+app.get('/api/wa/visibility', waNeed, wrap(async (req, res) => res.json({ vis: await waVis() })));
+app.put('/api/wa/visibility', superOnly, wrap(async (req, res) => { const v = ['all', 'mine_new', 'mine'].includes((req.body || {}).vis) ? req.body.vis : null; if (!v) return res.status(400).json({ error: 'Choose an option' });
+  await q(`INSERT INTO settings(k,v) VALUES('wa_vis',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [v]); res.json({ ok: true }); }));
 // ---------- 🟢 Team inbox: tabs, assign, close, labels, internal notes, quick replies, auto-replies, reports ----------
 const WA_TAB = {
   new: `(COALESCE(t.status,'open')='open' AND t.assigned_to IS NULL AND NOT EXISTS (SELECT 1 FROM wa_messages mo WHERE mo.thread_id=t.id AND mo.dir='out' AND COALESCE(mo.sent_by_name,'')<>'Auto-reply'))`,
