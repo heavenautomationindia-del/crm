@@ -567,6 +567,32 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 63 — Work form prices by the engineer (with / without GST), document type, payments per branch, payment date
+
+- **Work form**: the office adds only product, qty and details — **no price** when creating the ticket.
+- **Engineer**: when a material is marked as used, it asks **Price per unit** and **"Price includes GST?" — Yes, incl. GST / No, + GST** (GST % from the product, 18% for a new one). Needed before Paid / Pay later / Sign & bill (not for Free).
+- **Bill / report** follows it: incl. GST → GST is taken out of the price; + GST → GST is added. Each line shows rate without GST, GST % and ₹, amount; totals show **Taxable value, CGST, SGST, Total**.
+- **Document type** when signing: **Bill of Material / Supply of Material / Quotation** — the printed title follows it.
+- No text gets highlighted while signing.
+- **Payments per branch**: each branch's admins see **only their own cash / bank accounts** (no other-branch accounts showing ₹0). Super Admin sets the branch of each account in **⚙ Accounts & opening balances**; an account with no branch shows only where it was used. Payment screens list the ticket branch's accounts.
+- **Billing overview** cards in the same style as Payments (HDFC / Cash): dark **Sales this month** card, then Received, To collect (red), Purchases, To pay vendors, Expenses, Quotations — swipe on phones, tap to open.
+- **📅 Payment date** on "Confirm payment / Payment received / Pay later" — the payment (and the completion) is saved on that date (no future dates). Payments page shows it on that day.
+
+## Version 62 — Same mobile number at another location (like Swipe)
+
+- **Customers** (Billing → Customers / ＋ Customer) and **Leads**: saving a number that is already saved no longer stops you. A pop-up shows who already has it (name, company, address) and asks **"Add again as a separate customer / lead at <new address>?"** → **Yes, add as new** saves it (e.g. another site or branch with the same contact). Cancel keeps the form open.
+
+## Version 61 — Lead fixes, month-end backup, attendance GPS, menu numbers off
+
+- **Menu numbers & "🆕 new" panel removed** (Leads, Services, Billing, Warranty, Projects, Field visits, Call leads, Attendance) and no yellow highlight. Only **WhatsApp** and **Chat** show numbers. Fixed: the Chat number was also written on the WhatsApp badge.
+- **Leads**
+  - Opening a lead no longer jumps down to the chat (the chat box was taking the cursor).
+  - **📝 Notes & call log**: a note shows straight away under the box (newest first, who and when), with the lead's own notes on top. Enter key adds it.
+  - **⏰ Reminder** in *New lead*: date **and time** → goes to the agent's to-do with a reminder (before: date only, no reminder).
+  - After **Edit → Save** the lead opens again, so the follow-up card (change date / time / who) is right there.
+- **💾 Backup** (Super Admin, Profile): one ZIP with an **Excel file** (a sheet per table) + an exact copy (data.json) for restoring. "With photos & files" includes photos, voice notes and files. **Every month-end** (last 3 days, and first 5 days of the next month) a pop-up + bell reminds you until the backup is downloaded.
+- **Attendance check-in**: when the phone's GPS is slow indoors the app now tries again longer and uses the last good location from the past 10 minutes. If there is still no location it explains exactly why (blocked permission or weak signal) with **↻ Try again** — instead of "Location is off".
+
 ## Version 60 — Cash & bank balances, Work form with signed bill, Pay later, notification fixes
 
 **Payments (🏦 Accounts & timeline)**

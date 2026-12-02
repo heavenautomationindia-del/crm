@@ -1,7 +1,7 @@
 const express = require('express');
 const { Pool } = require('pg');
 const path = require('path');
-const crypto = require('crypto');
+const crypto = require('crypto'), zlib = require('zlib');
 const webpush = require('web-push');
 let VAPID_PUB = '';
 
@@ -297,7 +297,7 @@ app.post('/api/seen', wrap(async (req, res) => {
 }));
 app.get('/api/pulse', wrap(async (req, res) => {
   const r = (await q('SELECT COALESCE(MAX(id),0)::int last, COUNT(*) FILTER (WHERE NOT read)::int unread FROM notifications WHERE user_id=$1', [req.user.id])).rows[0];
-  res.set('Cache-Control', 'no-store').json({ v: VER, last: r.last, unread: r.unread, nb: await newBadges(req).catch(() => null), chat: can(req.user, 'chat') ? await chatUnread(req.user.id).catch(() => 0) : 0, wa: can(req.user, 'whatsapp') ? await waUnread(req.user).catch(() => 0) : 0, wa_last: can(req.user, 'whatsapp') ? ((await q('SELECT COALESCE(MAX(id),0)::int n FROM wa_messages').catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n) : 0, chat_last: (await q('SELECT COALESCE(MAX(id),0)::int n FROM chat_messages')).rows[0].n });
+  res.set('Cache-Control', 'no-store').json({ v: VER, last: r.last, unread: r.unread, nb: null, chat: can(req.user, 'chat') ? await chatUnread(req.user.id).catch(() => 0) : 0, wa: can(req.user, 'whatsapp') ? await waUnread(req.user).catch(() => 0) : 0, wa_last: can(req.user, 'whatsapp') ? ((await q('SELECT COALESCE(MAX(id),0)::int n FROM wa_messages').catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n) : 0, chat_last: (await q('SELECT COALESCE(MAX(id),0)::int n FROM chat_messages')).rows[0].n });
 }));
 app.get('/api/me', (req, res) => res.json(me(req.user)));
 // Super Admin edits their own name / phone / email from Profile
@@ -422,8 +422,8 @@ app.post('/api/leads', need('leads'), wrap(async (req, res) => {
   if (!o.name) return res.status(400).json({ error: 'Enter the lead name' });
   const dg = digits(o.phone), bId = await leadBrand(req.user, req.body.brand_id);
   if (dg.length >= 7) {
-    const d = (await q(`SELECT name FROM leads WHERE regexp_replace(phone,'[^0-9]','','g')=$1 AND brand_id=$2 LIMIT 1`, [dg, bId])).rows[0];
-    if (d) return res.status(409).json({ error: `A lead with this phone already exists (${d.name})` });
+    const d = req.body.allow_dup ? [] : (await q(`SELECT id, name, company, address FROM leads WHERE regexp_replace(phone,'[^0-9]','','g')=$1 AND brand_id=$2 ORDER BY id LIMIT 5`, [dg, bId])).rows;
+    if (d.length) return res.status(409).json({ error: `A lead with this phone already exists (${d[0].name})`, dup: true, matches: d });
   }
   const lf = locFields(req.body, req.user);
   if (lf.error) return res.status(400).json({ error: lf.error });
@@ -490,7 +490,7 @@ app.post('/api/leads/:id/note', need('leads'), wrap(async (req, res) => {
   if (!await leadOK(req, res, req.params.id)) return;
   const r = await q('UPDATE leads SET last_contact=now(), updated_at=now() WHERE id=$1 RETURNING id', [req.params.id]);
   if (!r.rows[0]) return res.status(404).json({ error: 'Not found' });
-  await leadLog(r.rows[0].id, req.user.name, t); res.json({ ok: true });
+  await leadLog(r.rows[0].id, req.user.name, '📝 ' + t); res.json({ ok: true });
 }));
 
 // a won lead becomes a service customer (same brand) — reused if the phone already exists
@@ -734,7 +734,7 @@ app.get('/api/meta', wrap(async (req, res) => {
   const ag = await q(`SELECT id,name FROM users WHERE role IN ('${SUPER}','Admin','Sales Admin','Sales') AND active ORDER BY name`);
   let it = { rows: [] }; try { it = await q('SELECT id,name FROM issue_types ORDER BY id'); } catch (e) { /* table missing: fall back to defaults */ }
   const ISSUE_TYPES = it.rows, JT = (await q('SELECT id,name FROM job_types ORDER BY id')).rows, brands = (await q('SELECT id,name FROM brands ORDER BY id')).rows;
-  res.json({ SERVICE_TYPES: ISSUE_TYPES.length ? ISSUE_TYPES.map(r => r.name) : SERVICE_TYPES, ISSUE_TYPES, JOB_TYPES: JT.map(r => r.name), JOB_TYPE_ROWS: JT, brands, VISIT_TYPES, STATUSES, APPROVALS, BANKS: ST().BANKS, ROLES, PERMS, DEFAULTS: roleDefaults(), CUSTOM_ROLES: ST().CUSTOM_ROLES, TECH_KEYS, STAFF_KEYS, LEAD_STAGES, LEAD_PRIORITIES, LEAD_SOURCES: ST().LEAD_SOURCES, LEAD_INTERESTS: ST().LEAD_INTERESTS, LEAVE_TYPES, technicians: await techList(brQ(req)), agents: ag.rows });
+  res.json({ SERVICE_TYPES: ISSUE_TYPES.length ? ISSUE_TYPES.map(r => r.name) : SERVICE_TYPES, ISSUE_TYPES, JOB_TYPES: JT.map(r => r.name), JOB_TYPE_ROWS: JT, brands, VISIT_TYPES, STATUSES, APPROVALS, BANKS: ST().BANKS, ACC_BRANCH: await accBranch(), ROLES, PERMS, DEFAULTS: roleDefaults(), CUSTOM_ROLES: ST().CUSTOM_ROLES, TECH_KEYS, STAFF_KEYS, LEAD_STAGES, LEAD_PRIORITIES, LEAD_SOURCES: ST().LEAD_SOURCES, LEAD_INTERESTS: ST().LEAD_INTERESTS, LEAVE_TYPES, technicians: await techList(brQ(req)), agents: ag.rows });
 }));
 
 // issue types (for services) and job types (for jobs): add = Super Admin or "Add issue types & job types"; delete = Super Admin only
@@ -1218,7 +1218,7 @@ app.post('/api/services/:id/pending', techOnly, wrap(async (req, res) => {
   if (s.status !== 'On-Process') return res.status(400).json({ error: 'Job is not in progress' });
   const reason = String(req.body.reason || '').trim(), rec = money(req.body.received);
   if (!reason) return res.status(400).json({ error: 'Please give a reason' });
-  { s.__by = req.user.name; const e = await matUsed(s, req.body.used); if (e) return res.status(400).json({ error: e }); }
+  { s.__by = req.user.name; const e = await matUsed(s, req.body.used, req.body.prices); if (e) return res.status(400).json({ error: e }); }
   await q(`UPDATE services SET status='Work Pending', work_status='Pending', pending_reason=$2, amount_received=amount_received+$3 WHERE id=$1`, [s.id, reason, rec]);
   await log(s.id, req.user.name, 'Marked pending: ' + reason + (rec ? ` · received ₹${rec}` : ''));
   await notify(await admins(s.brand_id), 'Work pending', `${req.user.name} marked #${s.ticket_no} pending: ${reason}${rec ? ` · collected ₹${rec}` : ''}`, s.id); res.json({ ok: true });
@@ -1231,10 +1231,14 @@ app.post('/api/services/:id/done', techOnly, wrap(async (req, res) => {
   // Free or Paid? Paid → Cash (amount) or Bank (amount + transfer screenshot)
   const b = req.body, billing = b.billing;
   if (!['Free', 'Paid', 'Billing', 'Later'].includes(billing)) return res.status(400).json({ error: 'Choose Free, Paid, Pay later or Billing' });
-  { s.__by = req.user.name; const e = await matUsed(s, b.used); if (e) return res.status(400).json({ error: e }); }
+  { s.__by = req.user.name; const e = await matUsed(s, b.used, b.prices); if (e) return res.status(400).json({ error: e }); }
   const wantBill = !!b.make_bill && billing !== 'Billing';
   if (wantBill && (!/^data:image\/png;base64,/.test(b.sign_tech || '') || !/^data:image\/png;base64,/.test(b.sign_cust || ''))) return res.status(400).json({ error: 'Both signatures are needed to make the bill — engineer and customer' });
   if ((await q(`SELECT 1 FROM svc_materials WHERE service_id=$1 AND status='requested'`, [s.id])).rows.length) return res.status(400).json({ error: 'Some extra material is still waiting for admin to add it. Ask admin to add it first.' });
+  if (billing === 'Paid' || billing === 'Later' || (wantBill && billing !== 'Free')) {   // every used material needs its price
+    const miss = (await q(`SELECT name FROM svc_materials WHERE service_id=$1 AND status='issued' AND COALESCE(used,issued)>0 AND (COALESCE(rate,0)<=0 OR price_incl IS NULL)`, [s.id])).rows;
+    if (miss.length) return res.status(400).json({ error: `Enter the price (and with / without GST) for: ${miss.map(m => m.name).join(', ')}` });
+  }
   if (wantBill) await workBillMake(s, b, req.user);
   if (billing === 'Later') {   // engineer does not know the charge: office fixes the amount and collects it later
     const charge = money(b.charge);
@@ -1311,6 +1315,21 @@ app.post('/api/services/:id/settle', need('payments'), wrap(async (req, res) => 
   const s = (await q('SELECT * FROM services WHERE id=$1', [req.params.id])).rows[0];
   if (!s) return res.status(404).json({ error: 'Not found' });
   if (!brandOK(req.user, s)) return res.status(403).json({ error: 'This ticket belongs to another brand' });
+  {   // payment date chosen by the office (default today): the money and the completion are recorded on that day
+    const today = await todayIST(), pd = isDate((req.body || {}).date) ? req.body.date : null;
+    if (pd && pd > today) return res.status(400).json({ error: 'The payment date cannot be in the future' });
+    if (pd && pd !== today) {
+      const p0 = (await q('SELECT COALESCE(MAX(id),0) n FROM payments')).rows[0].n, b0 = (await q('SELECT COALESCE(MAX(id),0) n FROM bl_payments').catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n, j0 = res.json.bind(res);
+      res.json = body => { if (!body || !body.ok) return j0(body);
+        (async () => { try {
+          await q('UPDATE payments SET paid_on=$3 WHERE service_id=$1 AND id>$2', [s.id, p0, pd]);
+          await q(`UPDATE bl_payments SET pay_date=$3 WHERE id>$2 AND doc_id IN (SELECT id FROM bl_docs WHERE service_id=$1)`, [s.id, b0, pd]).catch(() => {});
+          await q(`UPDATE services SET resolved_on=(($2::date + (now() AT TIME ZONE '${TZ}')::time) AT TIME ZONE '${TZ}') WHERE id=$1 AND status='Resolved' AND resolved_on > now() - interval '5 minutes'`, [s.id, pd]);
+          await log(s.id, req.user.name, `📅 Payment date set to ${pd}`);
+        } catch (e) { console.error('settle date', e.message); } j0(body); })();
+        return res; };
+    }
+  }
   const cashDue = Math.max(0, Number(s.amount_received) - Number(s.received_settled)), bankDue = Math.max(0, Number(s.bank_amount || 0) - Number(s.bank_settled || 0)), close = s.status === 'Awaiting Payment';
   if (!close && cashDue <= 0 && bankDue <= 0) return res.status(400).json({ error: 'Nothing to settle' });
   const b = req.body || {}, cashBank = ST().BANKS.includes(b.bank) ? b.bank : null, trBank = ST().BANKS.includes(b.transfer_bank) ? b.transfer_bank : null;
@@ -1772,18 +1791,110 @@ app.get('/cal/:tok.ics', wrap(async (req, res) => {
 
 // ---------- payments overview (Dashboard + "Payments" page) ----------
 // Who paid on a day (customer, ticket, amount, mode), day / month totals and ticket status counts — brand-scoped.
+// ---------- 💾 Backup: one ZIP with an Excel file (a sheet per table) + exact data (data.json) — monthly reminder for the Super Admin ----------
+const CRC_T = (() => { const t = new Int32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c; } return t; })();
+const crc32b = (buf, prev = 0) => { let c = ~prev; for (let i = 0; i < buf.length; i++) c = CRC_T[(c ^ buf[i]) & 0xff] ^ (c >>> 8); return ~c >>> 0; };
+class ZipOut {   // streaming ZIP (deflate + data descriptors), no extra package needed
+  constructor(out) { this.o = out; this.off = 0; this.list = []; }
+  w(b) { this.o.write(b); this.off += b.length; }
+  async add(name, producer) {
+    const nb = Buffer.from(name, 'utf8'), start = this.off, d = new Date(), dt = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xffff, dd = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xffff;
+    const h = Buffer.alloc(30); h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(0x0808, 6); h.writeUInt16LE(8, 8); h.writeUInt16LE(dt, 10); h.writeUInt16LE(dd, 12); h.writeUInt16LE(nb.length, 26);
+    this.w(h); this.w(nb);
+    const def = zlib.createDeflateRaw({ level: 6 }); let crc = 0, us = 0, cs = 0;
+    def.on('data', c => { cs += c.length; this.w(c); });
+    const ended = new Promise(r => def.once('end', r));
+    const write = buf => { if (!buf || !buf.length) return; crc = crc32b(buf, crc); us += buf.length; if (!def.write(buf)) return new Promise(r => def.once('drain', r)); };
+    await producer(write); def.end(); await ended;
+    const dsc = Buffer.alloc(16); dsc.writeUInt32LE(0x08074b50, 0); dsc.writeUInt32LE(crc, 4); dsc.writeUInt32LE(cs, 8); dsc.writeUInt32LE(us, 12); this.w(dsc);
+    this.list.push({ nb, crc, cs, us, start, dt, dd });
+  }
+  end() {
+    const cdStart = this.off;
+    for (const f of this.list) { const c = Buffer.alloc(46); c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt16LE(0x0808, 8); c.writeUInt16LE(8, 10); c.writeUInt16LE(f.dt, 12); c.writeUInt16LE(f.dd, 14); c.writeUInt32LE(f.crc, 16); c.writeUInt32LE(f.cs, 20); c.writeUInt32LE(f.us, 24); c.writeUInt16LE(f.nb.length, 28); c.writeUInt32LE(f.start, 42); this.w(c); this.w(f.nb); }
+    const e = Buffer.alloc(22); e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(this.list.length, 8); e.writeUInt16LE(this.list.length, 10); e.writeUInt32LE(this.off - cdStart, 12); e.writeUInt32LE(cdStart, 16); this.w(e); this.o.end();
+  }
+}
+const BK_SKIP = /^(push_subs|sessions?|menu_seen|menu_seen_item)$/;
+async function bkWindow() {   // last 3 days of a month and first 5 days of the next → time for that month's backup
+  const t = await todayIST(), [y, m, d] = t.split('-').map(Number), last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  if (d >= last - 2) return { month: t.slice(0, 7), from: `${t.slice(0, 8)}${String(last - 2).padStart(2, '0')}` };
+  if (d <= 5) { const pm = new Date(Date.UTC(y, m - 2, 1)), py = pm.getUTCFullYear(), pmo = pm.getUTCMonth() + 1, pl = new Date(Date.UTC(py, pmo, 0)).getUTCDate(); return { month: `${py}-${String(pmo).padStart(2, '0')}`, from: `${py}-${String(pmo).padStart(2, '0')}-${String(pl - 2).padStart(2, '0')}` }; }
+  return null;
+}
+const bkLast = async () => { try { return JSON.parse(((await q(`SELECT v FROM settings WHERE k='backup_last'`)).rows[0] || {}).v || 'null'); } catch (e) { return null; } };
+app.get('/api/backup/status', superOnly, wrap(async (req, res) => {
+  const last = await bkLast(), win = await bkWindow(), due = !!(win && !(last && last.day >= win.from));
+  if (due) {   // one bell notification per month
+    const k = 'backup_notified:' + win.month;
+    if (!(await q('SELECT 1 FROM settings WHERE k=$1', [k])).rows.length) {
+      await q(`INSERT INTO settings(k,v) VALUES($1,'1') ON CONFLICT DO NOTHING`, [k]);
+      const sup = (await q('SELECT id FROM users WHERE active AND role=$1', [SUPER])).rows.map(r => r.id);
+      const ml = new Date(win.month + '-15T12:00:00Z').toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+      await notify(sup, '💾 Month-end backup', `Download the ${ml} backup and keep it safe (Profile → Backup).`, null, 'backup');
+    }
+  }
+  res.set('Cache-Control', 'no-store').json({ last, due, month: win ? win.month : null });
+}));
+app.get('/api/backup/download', superOnly, wrap(async (req, res) => {
+  const files = req.query.files === '1', today = await todayIST();
+  const tabs = (await q(`SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE' ORDER BY table_name`)).rows.map(r => r.table_name).filter(t => !BK_SKIP.test(t));
+  const cols = {}; (await q(`SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema=current_schema() ORDER BY table_name, ordinal_position`)).rows.forEach(r => { (cols[r.table_name] = cols[r.table_name] || []).push(r); });
+  const co = ((await q(`SELECT v FROM settings WHERE k='company_name'`).catch(() => ({ rows: [] }))).rows[0] || {}).v || 'rago';
+  const fname = `${String(co).replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase() || 'rago'}-backup-${today}${files ? '-with-files' : ''}.zip`;
+  res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="${fname}"`, 'Cache-Control': 'no-store' });
+  const z = new ZipOut(res), counts = {};
+  // 1) exact data, page by page (photos / voice / files as base64 only "with files")
+  await z.add('data.json', async write => {
+    await write(Buffer.from(`{"made":"${new Date().toISOString()}","with_files":${files},"tables":{`));
+    let first = true;
+    for (const t of tabs) {
+      const bin = (cols[t] || []).filter(c => c.data_type === 'bytea').map(c => c.column_name);
+      await write(Buffer.from(`${first ? '' : ','}${JSON.stringify(t)}:[`)); first = false;
+      let off = 0, n = 0;
+      for (;;) {
+        const rows = (await q(`SELECT * FROM "${t}" ORDER BY ctid LIMIT 500 OFFSET ${off}`)).rows; if (!rows.length) break; off += rows.length;
+        for (const r of rows) { for (const b of bin) r[b] = r[b] == null ? null : files ? { b64: Buffer.from(r[b]).toString('base64') } : { bytes: Buffer.from(r[b]).length }; await write(Buffer.from((n++ ? ',' : '') + JSON.stringify(r))); }
+        if (rows.length < 500) break;
+      }
+      counts[t] = n; await write(Buffer.from(']'));
+    }
+    await write(Buffer.from('}}'));
+  });
+  // 2) the same data as one Excel file to open and read (files left out)
+  try {
+    const ExcelJS = require('exceljs'), wb = new ExcelJS.Workbook(); wb.creator = 'Rago CRM'; const used = new Set();
+    const ix = wb.addWorksheet('Index'); ix.columns = [{ header: 'Table', key: 't', width: 30 }, { header: 'Rows', key: 'n', width: 10 }]; tabs.forEach(t => ix.addRow({ t, n: counts[t] || 0 }));
+    for (const t of tabs) {
+      if (!counts[t]) continue;
+      let nm = t.slice(0, 31); while (used.has(nm)) nm = nm.slice(0, 28) + '_' + Math.floor(Math.random() * 99); used.add(nm);
+      const ws = wb.addWorksheet(nm), cl = (cols[t] || []).map(c => c.column_name), bin = new Set((cols[t] || []).filter(c => c.data_type === 'bytea').map(c => c.column_name));
+      ws.addRow(cl).font = { bold: true };
+      const rows = (await q(`SELECT * FROM "${t}" ORDER BY ctid LIMIT 50000`)).rows;
+      for (const r of rows) ws.addRow(cl.map(c => { const v = r[c]; if (v == null) return null; if (bin.has(c)) return `[file ${Buffer.from(v).length} bytes]`; if (v instanceof Date) return v; if (typeof v === 'object') return JSON.stringify(v).slice(0, 32000); const sv = typeof v === 'string' ? v.slice(0, 32000) : v; return sv; }));
+    }
+    const xbuf = Buffer.from(await wb.xlsx.writeBuffer());
+    await z.add(`backup-${today}.xlsx`, async write => { await write(xbuf); });
+  } catch (e) { console.error('backup xlsx', e.message); }
+  await z.add('README.txt', async write => { await write(Buffer.from(`Rago CRM backup · ${today}\r\n\r\nbackup-${today}.xlsx  → open in Excel: one sheet per table (photos / files not included).\r\ndata.json  → exact copy of every table, used to restore${files ? ' (photos, voice notes and files included as base64)' : ' (photos / files not included — download "with photos & files" for those)'}.\r\n\r\nKeep this file private: it has customer data and staff logins.\r\nTables: ${tabs.length} · rows: ${Object.values(counts).reduce((a, b) => a + b, 0)}\r\n`)); });
+  z.end();
+  await q(`INSERT INTO settings(k,v) VALUES('backup_last',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify({ day: today, at: new Date().toISOString(), by: req.user.name, files, tables: tabs.length, rows: Object.values(counts).reduce((a, b) => a + b, 0) })]).catch(() => {});
+}));
 // ---------- 🧰 Work form: materials for a ticket (office issues, engineer marks used / asks for more, unused comes back to the store) ----------
 const matCan = u => isSuper(u) || can(u, 'service_create') || can(u, 'service_edit') || can(u, 'billing');
 const MQ = v => Math.max(0, Math.round((+v || 0) * 1000) / 1000);
 async function matInit() {
-  if (ACC_READY.has('mat' + coId())) return;
+  if (ACC_READY.has('mat2' + coId())) return;
   await q(`CREATE TABLE IF NOT EXISTS svc_materials (id SERIAL PRIMARY KEY, service_id INT NOT NULL REFERENCES services(id) ON DELETE CASCADE, product_id INT, name TEXT NOT NULL, unit TEXT,
     issued NUMERIC(12,3) DEFAULT 0, used NUMERIC(12,3), returned NUMERIC(12,3) DEFAULT 0, rate NUMERIC(12,2) DEFAULT 0, note TEXT, status TEXT DEFAULT 'issued', requested_by TEXT, added_by TEXT, created_at TIMESTAMPTZ DEFAULT now());
     CREATE INDEX IF NOT EXISTS idx_svcmat ON svc_materials(service_id);
     ALTER TABLE services ADD COLUMN IF NOT EXISTS mat_state TEXT;
     ALTER TABLE services ADD COLUMN IF NOT EXISTS mat_returned_at TIMESTAMPTZ;
-    ALTER TABLE services ADD COLUMN IF NOT EXISTS mat_returned_by TEXT;`);
-  ACC_READY.add('mat' + coId());
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS mat_returned_by TEXT;
+    ALTER TABLE svc_materials ADD COLUMN IF NOT EXISTS price_incl BOOLEAN;
+    ALTER TABLE svc_materials ADD COLUMN IF NOT EXISTS tax NUMERIC(5,2) DEFAULT 18;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS bill_kind TEXT;`);
+  ACC_READY.add('mat2' + coId());
 }
 async function matInfo(sid) {
   await matInit();
@@ -1813,14 +1924,14 @@ app.get('/api/svc-products', wrap(async (req, res) => {
 }));
 async function matAddOne(s, it, by) {
   const qty = MQ(it.qty), name = String(it.name || '').trim().slice(0, 160);
-  let pid = +it.product_id || null, unit = String(it.unit || '').trim().slice(0, 20) || 'Nos', rate = money(it.rate);
-  if (pid) { const pr = (await q('SELECT id, name, unit, price FROM bl_products WHERE id=$1', [pid])).rows[0]; if (!pr) return 'Product not found'; unit = it.unit || pr.unit || unit; if (!it.name) it.name = pr.name; }
+  let pid = +it.product_id || null, unit = String(it.unit || '').trim().slice(0, 20) || 'Nos', rate = money(it.rate), tax = 18;
+  if (pid) { const pr = (await q('SELECT id, name, unit, price, tax FROM bl_products WHERE id=$1', [pid])).rows[0]; if (!pr) return 'Product not found'; unit = it.unit || pr.unit || unit; if (!it.name) it.name = pr.name; tax = pr.tax == null ? 18 : +pr.tax; }
   else if (it.save_product && name) {   // new product goes into the product list too
     pid = (await q(`INSERT INTO bl_products(name,unit,price,kind,brand_id,description) VALUES($1,$2,$3,'product',$4,$5) RETURNING id`, [name, unit, rate, s.brand_id || null, String(it.note || '').slice(0, 300) || null])).rows[0].id;
   }
   const nm = String(it.name || name).trim().slice(0, 160); if (!nm) return 'Enter the material name';
   if (qty <= 0) return `Enter the quantity for ${nm}`;
-  const r = (await q(`INSERT INTO svc_materials(service_id,product_id,name,unit,issued,rate,note,status,added_by) VALUES($1,$2,$3,$4,$5,$6,$7,'issued',$8) RETURNING id`, [s.id, pid, nm, unit, qty, rate, String(it.note || '').slice(0, 300) || null, by])).rows[0];
+  const r = (await q(`INSERT INTO svc_materials(service_id,product_id,name,unit,issued,rate,note,status,added_by,tax,price_incl) VALUES($1,$2,$3,$4,$5,$6,$7,'issued',$8,$9,$10) RETURNING id`, [s.id, pid, nm, unit, qty, rate, String(it.note || '').slice(0, 300) || null, by, tax, rate ? it.price_incl !== false : null])).rows[0];
   if (pid) await blStockMove(pid, -qty, 'issue', null, `Given to engineer · ticket #${s.ticket_no}`, by);
   return { id: r.id, name: nm, qty };
 }
@@ -1891,8 +2002,12 @@ app.post('/api/services/:id/materials/:mid/approve', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 // engineer marks what was used (pending / finish); the rest goes back to the store
-async function matUsed(s, used) {
+async function matUsed(s, used, prices) {
   await matInit();
+  if (prices && typeof prices === 'object') for (const [mid, pr] of Object.entries(prices)) {
+    if (!pr || pr.rate === undefined || pr.rate === '' || pr.rate === null) continue;
+    await q(`UPDATE svc_materials SET rate=$3, price_incl=$4 WHERE id=$1 AND service_id=$2 AND status='issued'`, [+mid, s.id, money(pr.rate), pr.incl === true || pr.incl === 'true' || pr.incl === 1]);
+  }
   if (!used || typeof used !== 'object') return null;
   const rows = (await q(`SELECT id, name, issued FROM svc_materials WHERE service_id=$1 AND status='issued'`, [s.id])).rows;
   for (const m of rows) if (used[m.id] !== undefined) { const u = MQ(used[m.id]); if (u > +m.issued + 0.0005) return `${m.name}: used ${u} is more than given (${+m.issued})`; }
@@ -1935,21 +2050,24 @@ app.get('/api/materials/pending', wrap(async (req, res) => {
   res.json({ items: rows });
 }));
 // work bill: used materials + service charge, signed by engineer and customer
+// one unit price "with GST" or "without GST" → both (paise kept)
+const gstOf = (v, incl, t) => { v = +v || 0; t = +t || 0; const ex = incl ? v / (1 + t / 100) : v, inc = incl ? v : v * (1 + t / 100); return { ex: Math.round(ex * 100) / 100, inc: Math.round(inc * 100) / 100 }; };
 async function workBillMake(s, b, u) {
-  const mats = (await q(`SELECT name, unit, used, issued, rate FROM svc_materials WHERE service_id=$1 AND status='issued' ORDER BY id`, [s.id])).rows;
+  const mats = (await q(`SELECT name, unit, used, issued, rate, price_incl, tax FROM svc_materials WHERE service_id=$1 AND status='issued' ORDER BY id`, [s.id])).rows;
   const free = b.billing === 'Free';
-  const items = mats.map(m => ({ d: m.name + (m.unit ? ` (${m.unit})` : ''), q: MQ(m.used ?? m.issued), r: free ? 0 : +m.rate })).filter(i => i.q > 0);
+  const items = mats.map(m => { const g = gstOf(free ? 0 : +m.rate, m.price_incl !== false, +(m.tax ?? 18)); return { d: m.name + (m.unit ? ` (${m.unit})` : ''), q: MQ(m.used ?? m.issued), r: g.inc, ex: g.ex, tax: +(m.tax ?? 18), incl: m.price_incl !== false }; }).filter(i => i.q > 0);
   const charge = free ? 0 : money(b.charge); if (charge > 0) items.push({ d: 'Service charge', q: 1, r: charge });
   const total = Math.round(items.reduce((t, i) => t + i.q * i.r, 0) * 100) / 100;
   const no = s.bill_no || (await q(`SELECT COALESCE(MAX(bill_no),1000)+1 n FROM services`)).rows[0].n;
-  await q(`UPDATE services SET bill_items=$2, bill_total=$3, bill_no=$4, bill_state='Billed', billed_at=now(), bill_note=COALESCE(bill_note,$5) WHERE id=$1`, [s.id, JSON.stringify(items), total, no, free ? 'Free service' : null]);
+  const kind = ['Bill of Material', 'Supply of Material', 'Quotation'].includes(b.doc_kind) ? b.doc_kind : 'Bill of Material';
+  await q(`UPDATE services SET bill_items=$2, bill_total=$3, bill_no=$4, bill_state='Billed', billed_at=now(), bill_note=COALESCE(bill_note,$5), bill_kind=$6 WHERE id=$1`, [s.id, JSON.stringify(items), total, no, free ? 'Free service' : null, kind]);
   for (const [k, st] of [['sign_tech', 'SignTech'], ['sign_cust', 'SignCust']]) {
     const m = /^data:(image\/png);base64,([A-Za-z0-9+/=]+)$/.exec(b[k] || ''); if (!m) continue;
     const buf = Buffer.from(m[2], 'base64'); if (buf.length > 1.5e6) continue;
     await q('DELETE FROM service_photos WHERE service_id=$1 AND stage=$2', [s.id, st]);
     await q('INSERT INTO service_photos(service_id,stage,caption,mime,data,uploaded_by) VALUES($1,$2,$3,$4,$5,$6)', [s.id, st, st === 'SignTech' ? u.name : (String(b.cust_name || '').slice(0, 80) || s.customer), m[1], buf, u.name]);
   }
-  await log(s.id, u.name, `🧾 Work bill #${no} made on site · ₹${total} · signed by engineer and customer`);
+  await log(s.id, u.name, `🧾 ${kind} #${no} made on site · ₹${total} · signed by engineer and customer`);
   return { no, total };
 }
 app.get('/api/services/:id/workbill', wrap(async (req, res) => {
@@ -1965,7 +2083,7 @@ app.get('/api/services/:id/workbill', wrap(async (req, res) => {
   const img = x => x ? `<img src="data:${x.mime};base64,${x.data.toString('base64')}" alt="">` : '<div class="nosig">Not signed</div>';
   const pay = sv.billing_type === 'Free' ? 'Free service' : sv.billing_type === 'Pay Later' ? 'Pay later — to be collected by the office' : sv.billing_type === 'Paid' ? `Paid on site · ${sv.pay_mode || ''} ${R((+sv.amount_received || 0) + (+sv.bank_amount || 0))}` : sv.status === 'Resolved' ? 'Paid' : 'Payment pending';
   const left = mat.unreturned;
-  res.set('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Work bill #${E(sv.bill_no || '')} · Ticket #${s.ticket_no}</title>
+  res.set('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${E(sv.bill_kind || 'Work bill')} #${E(sv.bill_no || '')} · Ticket #${s.ticket_no}</title>
 <style>body{font-family:-apple-system,Segoe UI,Arial,sans-serif;margin:0;background:#f4f2ee;color:#1d1d20}.pg{max-width:760px;margin:18px auto;background:#fff;border-radius:14px;padding:26px 28px;box-shadow:0 6px 24px rgba(0,0,0,.08)}
 .hd{display:flex;gap:14px;align-items:center;border-bottom:3px solid #e3aa2b;padding-bottom:14px}.hd img{max-height:56px;max-width:140px}.hd h1{margin:0;font-size:22px}.m{color:#666;font-size:13px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px}.bx{background:#faf8f3;border-radius:10px;padding:12px 14px}.bx small{display:block;color:#888;font-size:11px;text-transform:uppercase;letter-spacing:.06em;margin-bottom:4px}
@@ -1974,11 +2092,14 @@ table{width:100%;border-collapse:collapse;margin-top:18px}th,td{padding:9px 8px;
 .left{margin-top:16px;border:1px solid #f0c36d;background:#fff8e6;border-radius:10px;padding:10px 14px;font-size:13.5px}.pay{margin-top:12px;font-weight:700}.btn{display:inline-block;margin:14px auto 0;background:#1d1d20;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;cursor:pointer}
 @media print{body{background:#fff}.pg{box-shadow:none;margin:0;border-radius:0}.np{display:none}}@media(max-width:560px){.two,.sig{grid-template-columns:1fr}.pg{padding:18px;margin:0;border-radius:0}}</style></head><body><div class="pg">
 <div class="hd">${br.logo ? `<img src="data:${br.logo_mime};base64,${br.logo.toString('base64')}" alt="">` : ''}<div><h1>${E(br.legal_name || s.brand || '')}</h1><div class="m">${E(br.address || '')}${br.phone ? ' · ' + E(br.phone) : ''}${br.gstin ? ' · GSTIN ' + E(br.gstin) : ''}</div></div></div>
-<div class="two"><div class="bx"><small>Work bill</small><b>#${E(sv.bill_no || '—')}</b> · Ticket #${s.ticket_no}<div class="m">${when(sv.billed_at || sv.work_done_on || new Date())}</div><div class="m">Engineer: ${E(s.technician || '')}${s.helper ? ' + ' + E(s.helper) : ''}</div></div>
+<div class="two"><div class="bx"><small>${E(sv.bill_kind || 'Work bill')}</small><b>#${E(sv.bill_no || '—')}</b> · Ticket #${s.ticket_no}<div class="m">${when(sv.billed_at || sv.work_done_on || new Date())}</div><div class="m">Engineer: ${E(s.technician || '')}${s.helper ? ' + ' + E(s.helper) : ''}</div></div>
 <div class="bx"><small>Customer</small><b>${E(s.customer || '')}</b>${s.customer_company ? `<div>${E(s.customer_company)}</div>` : ''}<div class="m">${E(s.phone || '')}</div><div class="m">${E(s.address || '')}</div></div></div>
 <div class="m" style="margin-top:12px">${E(s.service_type || '')} · ${E(s.request_details || '')}${sv.completion_note ? '<br>Work done: ' + E(sv.completion_note) : ''}</div>
-<table><tr><th>Material / work</th><th>Qty</th><th>Rate</th><th>Amount</th></tr>${items.map(i => `<tr><td>${E(i.d)}</td><td>${+i.q}</td><td>${R(i.r)}</td><td>${R((+i.q || 0) * (+i.r || 0))}</td></tr>`).join('') || '<tr><td colspan="4" class="m">No materials</td></tr>'}
-<tr class="tot"><td colspan="3">Total</td><td>${R(total)}</td></tr></table><div class="pay">${E(pay)}</div>
+${(() => { const gl = items.map(i => { const q2 = +i.q || 0, ex = i.ex != null ? +i.ex : +i.r, amt = q2 * (+i.r || 0), tx = i.tax != null ? +i.tax : 0, taxable = Math.round(q2 * ex * 100) / 100; return { ...i, q2, ex, amt, tx, taxable, gst: Math.round((amt - taxable) * 100) / 100 }; });
+  const T = gl.reduce((a, x) => ({ taxable: a.taxable + x.taxable, gst: a.gst + x.gst }), { taxable: 0, gst: 0 });
+  return `<table><tr><th>Material / work</th><th>Qty</th><th>Rate (excl. GST)</th><th>GST</th><th>Amount</th></tr>${gl.map(i => `<tr><td>${E(i.d)}${i.tax != null ? `<div class="m">${i.incl ? 'Price incl. GST' : 'Price + GST'}</div>` : ''}</td><td>${i.q2}</td><td>${R(i.ex)}</td><td>${i.tax != null ? `${i.tx}%<div class="m">${R(i.gst)}</div>` : '—'}</td><td>${R(i.amt)}</td></tr>`).join('') || '<tr><td colspan="5" class="m">No materials</td></tr>'}
+<tr><td colspan="4">Taxable value</td><td>${R(T.taxable)}</td></tr>${T.gst > 0.004 ? `<tr><td colspan="4">CGST</td><td>${R(T.gst / 2)}</td></tr><tr><td colspan="4">SGST</td><td>${R(T.gst / 2)}</td></tr>` : ''}
+<tr class="tot"><td colspan="4">Total</td><td>${R(total)}</td></tr></table>`; })()}<div class="pay">${E(pay)}</div>
 ${left.length ? `<div class="left">📦 <b>Material not used</b> (returned to the office): ${left.map(x => `${E(x.name)} × ${x.qty}`).join(', ')}</div>` : ''}
 <div class="sig"><div class="s">${img(S.SignTech)}<b>Engineer · ${E((S.SignTech || {}).caption || s.technician || '')}</b></div><div class="s">${img(S.SignCust)}<b>Customer · ${E((S.SignCust || {}).caption || s.customer || '')}</b></div></div>
 <div class="np" style="text-align:center"><button class="btn" onclick="print()">🖨 Print / Save PDF</button></div></div></body></html>`);
@@ -1994,6 +2115,7 @@ async function accInit() {
   await q('ALTER TABLE bl_expenses ADD COLUMN IF NOT EXISTS account TEXT');
   ACC_READY.add(coId());
 }
+const accBranch = async () => { try { return JSON.parse(((await q(`SELECT v FROM settings WHERE k='acc_branch'`)).rows[0] || {}).v || '{}') || {}; } catch (e) { return {}; } };
 const accOpen = async () => { try { return JSON.parse(((await q(`SELECT v FROM settings WHERE k='acc_open'`)).rows[0] || {}).v || '{}') || {}; } catch (e) { return {}; } };
 const ACC_SQL = `
   SELECT 'svc' src, y.id, y.paid_on d, y.created_at at, y.amount amt, 'in' dir, COALESCE(y.mode, CASE WHEN y.bank ILIKE '%cash%' THEN 'Cash' ELSE 'Bank' END) mode, y.bank acc,
@@ -2021,13 +2143,15 @@ app.get('/api/accounts', wrap(async (req, res) => {
   const br = brQ(req) || (req.user.brand_id && !isSuper(req.user) ? +req.user.brand_id : 0);
   const BW = br ? ` AND br=${+br}` : '';
   // balance of every account (all time); opening balances count only for all branches
-  const open = br ? {} : await accOpen();
+  const open = await accOpen(), AB = await accBranch();
   const sums = (await q(`SELECT acc, SUM(CASE WHEN dir='in' THEN amt ELSE -amt END) bal, SUM(CASE WHEN dir='in' THEN amt ELSE 0 END) inn, SUM(CASE WHEN dir='out' THEN amt ELSE 0 END) outt, COUNT(*)::int n FROM (${ACC_SQL}) t WHERE true${BW} GROUP BY acc`)).rows;
-  const names = [...new Set([...ST().BANKS, ...Object.keys(open)])], by = {};
-  sums.forEach(r => { by[r.acc || ''] = r; });
+  const by = {}; sums.forEach(r => { by[r.acc || ''] = r; });
+  // a branch sees only its own cash / bank accounts (set in Opening balances); an account with no branch shows where it was used
+  const mine = n => !br || (AB[n] ? +AB[n] === +br : !!(by[n] && by[n].n));
+  const names = [...new Set([...ST().BANKS, ...Object.keys(open)])].filter(mine);
   const kindOf = n => /cash/i.test(n) ? 'cash' : 'bank';
-  const accounts = names.map(n => { const r = by[n] || {}, o = +((open[n] || {}).amt || open[n] || 0) || 0; return { name: n, kind: kindOf(n), opening: br2(o), in: br2(+r.inn || 0), out: br2(+r.outt || 0), balance: br2(o + (+r.bal || 0)), n: r.n || 0 }; });
-  Object.keys(by).filter(k => !names.includes(k)).forEach(k => { const r = by[k]; if (!+r.bal && !r.n) return; accounts.push({ name: k || '', label: k || 'No account chosen', kind: k ? kindOf(k) : 'none', opening: 0, in: br2(+r.inn), out: br2(+r.outt), balance: br2(+r.bal), n: r.n, other: true }); });
+  const accounts = names.map(n => { const r = by[n] || {}, o = (!br || (AB[n] && +AB[n] === +br)) ? (+((open[n] || {}).amt || open[n] || 0) || 0) : 0; return { name: n, kind: kindOf(n), opening: br2(o), in: br2(+r.inn || 0), out: br2(+r.outt || 0), balance: br2(o + (+r.bal || 0)), n: r.n || 0, branch: AB[n] || null }; });
+  Object.keys(by).filter(k => !names.includes(k) && !(k && ST().BANKS.includes(k))).forEach(k => { const r = by[k]; if (!+r.bal && !r.n) return; accounts.push({ name: k || '', label: k || 'No account chosen', kind: k ? kindOf(k) : 'none', opening: 0, in: br2(+r.inn), out: br2(+r.outt), balance: br2(+r.bal), n: r.n, other: true }); });
   // timeline for the chosen dates
   const p = [from, to], w = [`d BETWEEN $1 AND $2`];
   if (req.query.acc !== undefined && req.query.acc !== '') { p.push(req.query.acc === '-' ? '' : String(req.query.acc)); w.push(`COALESCE(acc,'')=$${p.length}`); }
@@ -2043,7 +2167,8 @@ app.get('/api/accounts', wrap(async (req, res) => {
     FROM services s LEFT JOIN customers c ON c.id=s.customer_id LEFT JOIN users t ON t.id=s.technician_id
     WHERE s.status='Awaiting Payment' AND (s.billing_type='Pay Later' OR s.bill_state='Billed')${br ? ` AND s.brand_id=${+br}` : ''} ORDER BY s.work_done_on DESC NULLS LAST LIMIT 100`)).rows;
   res.set('Cache-Control', 'no-store').json({ from, to, today, accounts, total: br2(accounts.reduce((t, a) => t + a.balance, 0)), rows, received: br2(+tot.inn), gave: br2(+tot.outt), net: br2(+tot.inn - +tot.outt), count: tot.n,
-    pending, modes: [...new Set(['Cash', 'UPI', 'Bank', 'Cheque', 'Card', 'Transfer'])], edit: accEdit(req.user), super: isSuper(req.user), banks: ST().BANKS });
+    pending, modes: [...new Set(['Cash', 'UPI', 'Bank', 'Cheque', 'Card', 'Transfer'])], edit: accEdit(req.user), super: isSuper(req.user), all_banks: ST().BANKS, branch_of: AB, branch: br || null,
+    banks: br ? ST().BANKS.filter(n => AB[n] ? +AB[n] === +br : true) : ST().BANKS });
 }));
 // money in / out that is not a bill (owner deposit, salary, rent paid in cash…) and transfers between accounts (cash deposited in bank)
 app.post('/api/accounts/entry', wrap(async (req, res) => {
@@ -2080,7 +2205,11 @@ app.post('/api/accounts/set', wrap(async (req, res) => {
 app.put('/api/accounts/opening', superOnly, wrap(async (req, res) => {
   const b = (req.body || {}).opening || {}, o = {};
   for (const n of ST().BANKS) if (b[n] !== undefined && b[n] !== '') o[n] = { amt: br2(+b[n] || 0) };
-  await q(`INSERT INTO settings(k,v) VALUES('acc_open',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(o)]); res.json({ ok: true });
+  await q(`INSERT INTO settings(k,v) VALUES('acc_open',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(o)]);
+  const bb = (req.body || {}).branch;
+  if (bb && typeof bb === 'object') { const ids = new Set((await q('SELECT id FROM brands')).rows.map(r => r.id)), m = {}; for (const n of ST().BANKS) if (+bb[n] && ids.has(+bb[n])) m[n] = +bb[n];
+    await q(`INSERT INTO settings(k,v) VALUES('acc_branch',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(m)]); }
+  res.json({ ok: true });
 }));
 app.get('/api/payments/overview', wrap(async (req, res) => {
   if (!(can(req.user, 'pay_overview') || (can(req.user, 'dashboard') && can(req.user, 'view_charges')))) return res.status(403).json({ error: 'Not allowed' });
@@ -5322,7 +5451,8 @@ app.post('/api/bl/customers', need('billing', 'service_create', 'customer_edit')
   o.name = o.name || o.company; if (!o.name && !o.phone) return res.status(400).json({ error: 'Enter a name or phone number' });
   if (o.phone && digits(o.phone).length < 7) return res.status(400).json({ error: 'Enter a valid phone number' });
   if (!blGstOk(o.gstin)) return res.status(400).json({ error: 'GSTIN should look like 33ABCDE1234F1Z5' });
-  if (o.phone) { const ex = (await q(`SELECT id, name FROM customers WHERE right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=$1 LIMIT 1`, [digits(o.phone).slice(-10)])).rows[0]; if (ex) return res.status(409).json({ error: `${ex.name} already has this phone number`, id: ex.id }); }
+  // same number can be another site / branch of the same customer (like Swipe): ask first, then allow
+  if (o.phone && !b.allow_dup) { const ex = (await q(`SELECT id, name, company, address, city FROM customers WHERE right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=$1 ORDER BY id LIMIT 5`, [digits(o.phone).slice(-10)])).rows; if (ex.length) return res.status(409).json({ error: `${ex[0].name} already has this phone number`, id: ex[0].id, dup: true, matches: ex }); }
   o.name = o.name || 'Customer ' + digits(o.phone).slice(-4); o.brand_id = blUserBrand(req.user, b.brand_id) || await blDefBrand(req.user);
   const ks = Object.keys(o), r = (await q(`INSERT INTO customers(${ks.join(',')}) VALUES(${ks.map((_, i) => '$' + (i + 1)).join(',')}) RETURNING id`, ks.map(k => o[k]))).rows[0];
   res.json({ ok: true, id: r.id });
