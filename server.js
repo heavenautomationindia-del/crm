@@ -96,13 +96,14 @@ const VISIT_TYPES = ['Onsite', 'Offsite'];
 const LEAD_STAGES = ['New Enquiry', 'Contacted', 'Site Visit', 'Quotation', 'Negotiation', 'Closed Won', 'Closed Lost'];
 const LEAD_PRIORITIES = ['Hot', 'Warm', 'Cold'];
 const LEAD_SOURCES_DEF = ['Call', 'WhatsApp', 'Walk-in', 'Website', 'Instagram', 'Referral', 'Other'];
+const CALL_REASONS_DEF = ['Personal / family call', 'Wrong number', 'Spam / sales call', 'Vendor / supplier', 'Existing customer — no new work'];
 const LEAD_INTERESTS_DEF = ['CCTV Cameras', 'Home Automation', 'Smart Lock / Access', 'Intercom', 'Alarm / Security', 'Networking / Wi-Fi', 'Other'];
 const STATUSES = ['New Ticket', 'Work Not Started', 'On-Process', 'Work Pending', 'Billing', 'Awaiting Payment', 'Resolved', 'Cancelled'];
 const APPROVALS = ['Pending', 'Approved', 'Rejected'];
 const BANKS_CO1 = ['HDFC BANK LTD - 50200080113661', 'HDFC BANK LTD - 50200090005267', 'SERVICE PETTY CASH', 'SALES PETTY CASH'];
 // settings kept in memory are kept separately for every company
 const CO_STATE = new Map();
-const ST = () => { const id = coId(); let st = CO_STATE.get(id); if (!st) { st = { ROLE_DEF: {}, CUSTOM_ROLES: [], WA_CFG: null, GSTKEY: '', MAIL_KEY: null, LEAD_SOURCES: [...LEAD_SOURCES_DEF], LEAD_INTERESTS: [...LEAD_INTERESTS_DEF], BANKS: id === 1 ? [...BANKS_CO1] : ['Cash', 'Bank account'] }; CO_STATE.set(id, st); } return st; };
+const ST = () => { const id = coId(); let st = CO_STATE.get(id); if (!st) { st = { ROLE_DEF: {}, CUSTOM_ROLES: [], WA_CFG: null, GSTKEY: '', MAIL_KEY: null, LEAD_SOURCES: [...LEAD_SOURCES_DEF], LEAD_INTERESTS: [...LEAD_INTERESTS_DEF], CALL_REASONS: [...CALL_REASONS_DEF], BANKS: id === 1 ? [...BANKS_CO1] : ['Cash', 'Bank account'] }; CO_STATE.set(id, st); } return st; };
 // Super Admin = owner: everything, and the ONLY role that can delete anything.
 // Admin staff / Sales staff / Technician staff: Super Admin ticks what each person can use.
 const SUPER = 'Super Admin';
@@ -117,9 +118,10 @@ const PERMS = [
   { k: 'types', l: 'Add issue types & job types', g: 'Actions' },
   { k: 'customer_edit', l: 'Edit customer name, company & phone', g: 'Actions' },
   { k: 'billing', l: 'Billing — quotations, invoices, products, stock & payments', g: 'Actions' },
+  { k: 'stock_edit', l: 'Edit stock by hand — stock in, stock out, set stock', g: 'Actions' },
   { k: 'purchases', l: 'Purchases, vendors, expenses & profit reports', g: 'Actions' },
   { k: 'warranty', l: 'Warranty & service — material cases, W&S vendors and charges', g: 'Actions' },
-  { k: 'lead_lists', l: 'Add lead sources & interests', g: 'Actions' },
+  { k: 'lead_lists', l: 'Settings lists — lead sources, interests, call-ignore reasons & product categories', g: 'Actions' },
   { k: 'leads_all', l: 'See all leads of the brand (not only their own)', g: 'Actions' },
   { k: 'att_team', l: 'See team attendance — who came, leave, absent, late', g: 'Attendance & pay' },
   { k: 'leave_approve', l: 'Approve leave / permission / attendance requests & mark attendance', g: 'Attendance & pay' },
@@ -346,8 +348,11 @@ const insLead = async (o, uid, brandId) => (await q(`INSERT INTO leads(name,phon
 const leadScope = (u, p) => {
   if (u.role === SUPER) return 'true';
   if ((u.permissions || []).includes('leads_all')) { if (!u.brand_id) return 'true'; p.push(u.brand_id); return `l.brand_id=$${p.length}`; }
-  p.push(u.id); let w = `(l.assigned_to=$${p.length} OR l.created_by=$${p.length} OR l.follow_to=$${p.length} OR EXISTS (SELECT 1 FROM fv_plans fp WHERE fp.lead_id=l.id AND fp.user_id=$${p.length} AND fp.status<>'cancelled'))`;
+  p.push(u.id); const me = p.length; let w = `(l.assigned_to=$${me} OR l.created_by=$${me} OR l.follow_to=$${me} OR EXISTS (SELECT 1 FROM fv_plans fp WHERE fp.lead_id=l.id AND fp.user_id=$${me} AND fp.status<>'cancelled'))`;
   if (u.brand_id) { p.push(u.brand_id); w += ` AND l.brand_id=$${p.length}`; }
+  // leads linked to a WhatsApp chat this person handles (main or extra person), or an unassigned chat whose lead has no agent
+  if (can(u, 'whatsapp') && ACC_READY.has('wai' + coId()))
+    w = `((${w}) OR EXISTS (SELECT 1 FROM wa_threads wt WHERE wt.lead_id=l.id AND (wt.assigned_to=$${me} OR $${me}=ANY(COALESCE(wt.co_assign,'{}')) OR (wt.assigned_to IS NULL AND l.assigned_to IS NULL))))`;
   return w;
 };
 const leadBrand = async (u, v) => {
@@ -356,10 +361,18 @@ const leadBrand = async (u, v) => {
   return (await q(`SELECT id FROM brands ORDER BY (lower(name)='heaven') DESC, id LIMIT 1`)).rows[0].id;
 };
 const leadOK = async (req, res, id) => {
+  if (can(req.user, 'whatsapp')) await waInboxInit().catch(() => {});   // chat-linked leads rule needs the inbox columns
   const p = [+id], sc = leadScope(req.user, p);
-  const l = (await q(`SELECT l.* FROM leads l WHERE l.id=$1 AND ${sc}`, p)).rows[0];
+  let l = (await q(`SELECT l.* FROM leads l WHERE l.id=$1 AND ${sc}`, p)).rows[0];
+  if (!l) l = await leadViaChat(req.user, +id);
   if (!l) { res.status(404).json({ error: 'Not found' }); return null; }
   return l;
+};
+// the chat's main person / extra people (or anyone who can see an unassigned chat whose lead has no agent)
+const leadViaChat = async (u, id) => {
+  if (!(isSuper(u) || can(u, 'whatsapp'))) return null;
+  const r = (await q(`SELECT l.* FROM leads l JOIN wa_threads t ON t.lead_id=l.id WHERE l.id=$1 AND (t.assigned_to=$2 OR $2=ANY(COALESCE(t.co_assign,'{}')) OR (t.assigned_to IS NULL AND l.assigned_to IS NULL)) LIMIT 1`, [id, u.id]).catch(() => ({ rows: [] }))).rows[0];
+  return r || null;
 };
 const leadLog = (id, who, text) => q('INSERT INTO lead_activity(lead_id,by_name,text) VALUES($1,$2,$3)', [id, who, text]);
 const MAPRE = /@(-?\d+\.\d+),(-?\d+\.\d+)|[?&](?:q|ll|query)=(-?\d+\.\d+),(-?\d+\.\d+)/;
@@ -383,6 +396,7 @@ const locFields = (b, u) => {
 const userName = async id => id ? ((await q('SELECT name FROM users WHERE id=$1', [id])).rows[0] || {}).name || '—' : 'Unassigned';
 
 app.get('/api/leads', need('leads'), wrap(async (req, res) => {
+  if (can(req.user, 'whatsapp')) await waInboxInit().catch(() => {});   // chat-linked leads rule needs the inbox columns
   const p = [], sc = leadScope(req.user, p);
   if (!req.user.brand_id && +req.query.brand) { p.push(+req.query.brand); }
   res.json((await q(`${LSEL} WHERE ${sc}${!req.user.brand_id && +req.query.brand ? ` AND l.brand_id=$${p.length}` : ''} ORDER BY l.last_contact DESC, l.id DESC LIMIT 3000`, p)).rows);
@@ -453,6 +467,7 @@ app.post('/api/leads/:id/followup', need('leads'), wrap(async (req, res) => {
   res.json({ ok: true, follow_up: date, follow_time: time, follow_to: who.id, follow_to_name: who.name });
 }));
 app.get('/api/leads/:id', need('leads'), wrap(async (req, res) => {
+  if (can(req.user, 'whatsapp')) await waInboxInit().catch(() => {});   // chat-linked leads rule needs the inbox columns
   const p = [+req.params.id], sc = leadScope(req.user, p);
   const l = (await q(`${LSEL} WHERE l.id=$1 AND ${sc}`, p)).rows[0];
   if (!l) return res.status(404).json({ error: 'Not found' });
@@ -728,7 +743,7 @@ const techList = async br => {
       const R = rulesOf(ru[t.id] || {}, off), wo = (await offDaysFor(t.id, R, today, today))(today);
       const win = pm.map(x => ({ f: x.ft || (x.session === 'Evening' ? m2hm(hm2m(R.out) - 120) : R.in), e: x.tt || (x.session === 'Morning' ? m2hm(hm2m(R.in) + 120) : R.out) }));
       const cur = win.find(w => w.f <= now && now < w.e);
-      t.away = leave ? 'On leave today' : wo ? 'Week off today' : hol ? 'Holiday · ' + hol : cur ? `On permission till ${cur.e}` : null;
+      t.away = leave ? (leave.session ? `Half-day leave today (${leave.session.toLowerCase()})` : 'On leave today') : wo ? 'Week off today' : hol ? 'Holiday · ' + hol : cur ? `On permission till ${cur.e}` : null;
       t.note = !t.away && win.length ? 'Permission ' + win.map(w => `${w.f}–${w.e}`).join(', ') : null;
     }
   } catch (e) { console.error('away', e.message); }
@@ -738,7 +753,7 @@ app.get('/api/meta', wrap(async (req, res) => {
   const ag = await q(`SELECT id,name FROM users WHERE role IN ('${SUPER}','Admin','Sales Admin','Sales') AND active ORDER BY name`);
   let it = { rows: [] }; try { it = await q('SELECT id,name FROM issue_types ORDER BY id'); } catch (e) { /* table missing: fall back to defaults */ }
   const ISSUE_TYPES = it.rows, JT = (await q('SELECT id,name FROM job_types ORDER BY id')).rows, brands = (await q('SELECT id,name FROM brands ORDER BY id')).rows;
-  res.json({ SERVICE_TYPES: ISSUE_TYPES.length ? ISSUE_TYPES.map(r => r.name) : SERVICE_TYPES, ISSUE_TYPES, JOB_TYPES: JT.map(r => r.name), JOB_TYPE_ROWS: JT, brands, VISIT_TYPES, STATUSES, APPROVALS, BANKS: ST().BANKS, ACC_BRANCH: await accBranch(), ROLES, PERMS, DEFAULTS: roleDefaults(), CUSTOM_ROLES: ST().CUSTOM_ROLES, TECH_KEYS, STAFF_KEYS, LEAD_STAGES, LEAD_PRIORITIES, LEAD_SOURCES: ST().LEAD_SOURCES, LEAD_INTERESTS: ST().LEAD_INTERESTS, LEAVE_TYPES, technicians: await techList(brQ(req)), agents: ag.rows });
+  res.json({ SERVICE_TYPES: ISSUE_TYPES.length ? ISSUE_TYPES.map(r => r.name) : SERVICE_TYPES, ISSUE_TYPES, JOB_TYPES: JT.map(r => r.name), JOB_TYPE_ROWS: JT, brands, VISIT_TYPES, STATUSES, APPROVALS, BANKS: ST().BANKS, ACC_BRANCH: await accBranch(), ROLES, PERMS, DEFAULTS: roleDefaults(), CUSTOM_ROLES: ST().CUSTOM_ROLES, TECH_KEYS, STAFF_KEYS, LEAD_STAGES, LEAD_PRIORITIES, LEAD_SOURCES: ST().LEAD_SOURCES, LEAD_INTERESTS: ST().LEAD_INTERESTS, CALL_REASONS: ST().CALL_REASONS, LEAVE_TYPES, technicians: await techList(brQ(req)), agents: ag.rows });
 }));
 
 // issue types (for services) and job types (for jobs): add = Super Admin or "Add issue types & job types"; delete = Super Admin only
@@ -1103,11 +1118,14 @@ app.get('/api/services/:id', wrap(async (req, res) => {
     if (previous.length) {
       const by = {}; (await q('SELECT service_id,done_by,done_on,changes FROM service_history WHERE service_id=ANY($1) ORDER BY id', [previous.map(p => p.id)])).rows.forEach(h => (by[h.service_id] = by[h.service_id] || []).push(h));
       previous.forEach(p => { p.history = (by[p.id] || []).slice(-12); });
+      const mt = {}; (await q(`SELECT service_id, name, unit, COALESCE(used, issued-returned) qty FROM svc_materials WHERE service_id=ANY($1) AND status<>'rejected' AND COALESCE(used, issued-returned)>0 ORDER BY id`, [previous.map(p => p.id)]).catch(() => ({ rows: [] }))).rows
+        .forEach(m => (mt[m.service_id] = mt[m.service_id] || []).push({ name: m.name, unit: m.unit, qty: +m.qty }));
+      previous.forEach(p => { p.materials = mt[p.id] || []; p.report = ['Resolved', 'Awaiting Payment', 'Billing'].includes(p.status); });
     }
   } catch (e) { console.error('previous services failed', e.message); previous = []; }
   const voices = (await q(`SELECT id, user_id, user_name, role, duration, created_at FROM service_voice WHERE service_id=$1 ORDER BY id`, [s.id])).rows;
   const mat = await matInfo(s.id);
-  res.json({ ...shape(s, req.user), payments: pay.rows, history: hist.rows, photos: ph.rows, previous, voices, materials: mat.items, mat_state: mat.state, mat_unreturned: mat.unreturned, mat_manage: matCan(req.user) });
+  res.json({ ...shape(s, req.user), payments: pay.rows, history: hist.rows, photos: ph.rows, previous, voices, materials: mat.items, mat_state: mat.state, mat_unreturned: mat.unreturned, mat_issues: mat.issues, mat_manage: matCan(req.user) });
 }));
 
 app.post('/api/services', need('service_create'), wrap(async (req, res) => {
@@ -1344,6 +1362,14 @@ app.post('/api/services/:id/settle', need('payments'), wrap(async (req, res) => 
         } catch (e) { console.error('settle date', e.message); } j0(body); })();
         return res; };
     }
+  }
+  await matInit();
+  if (s.mat_wait) return res.status(400).json({ error: 'The payment is already saved. This ticket is resolved by itself when the material issue is closed (Issues).' });
+  {   // open material issue: let the payment be saved, then keep the ticket open
+    const openIss = (await q(`SELECT COUNT(*)::int n FROM svc_mat_issues WHERE service_id=$1 AND status<>'closed'`, [s.id])).rows[0].n;
+    if (openIss) { const j1 = res.json.bind(res); res.json = body => { if (!body || !body.ok) return j1(body);
+      (async () => { try { const r = await q(`UPDATE services SET status='Awaiting Payment', resolved_on=NULL, mat_wait=true WHERE id=$1 AND status='Resolved' RETURNING id`, [s.id]);
+        if (r.rows.length) { await log(s.id, req.user.name, '🚨 Payment saved — ticket stays open till the material issue is closed'); body.held = 'Payment saved ✓ The ticket is resolved after the material issue is closed.'; } } catch (e) {} j1(body); })(); return res; }; }
   }
   const cashDue = Math.max(0, Number(s.amount_received) - Number(s.received_settled)), bankDue = Math.max(0, Number(s.bank_amount || 0) - Number(s.bank_settled || 0)), close = s.status === 'Awaiting Payment';
   if (!close && cashDue <= 0 && bankDue <= 0) return res.status(400).json({ error: 'Nothing to settle' });
@@ -1917,7 +1943,18 @@ async function matInit() {
     ALTER TABLE services ADD COLUMN IF NOT EXISTS rep_wait_thread INT;
     ALTER TABLE services ADD COLUMN IF NOT EXISTS rep_base TEXT;
     ALTER TABLE services ADD COLUMN IF NOT EXISTS rep_sent_at TIMESTAMPTZ;
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_svc_rep_token ON services(rep_token);`);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_svc_rep_token ON services(rep_token);
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS rating_co SMALLINT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS rating_eng SMALLINT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS rating_svc TEXT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS review_ok BOOLEAN;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS review_by TEXT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS review_at TIMESTAMPTZ;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS mat_wait BOOLEAN DEFAULT false;
+    CREATE TABLE IF NOT EXISTS svc_mat_issues (id SERIAL PRIMARY KEY, service_id INT NOT NULL REFERENCES services(id) ON DELETE CASCADE, material_id INT, product_id INT, name TEXT, unit TEXT,
+      qty NUMERIC(12,3) NOT NULL, status TEXT DEFAULT 'open', reason TEXT, reason_kind TEXT, reason_by TEXT, reason_at TIMESTAMPTZ, recv_qty NUMERIC(12,3) DEFAULT 0, recv_date DATE,
+      outcome TEXT, deductions JSONB, decided_by TEXT, decided_at TIMESTAMPTZ, note TEXT, created_by TEXT, created_at TIMESTAMPTZ DEFAULT now());
+    CREATE INDEX IF NOT EXISTS idx_matiss_svc ON svc_mat_issues(service_id, status);`);
   ACC_READY.add('mat3' + coId());
 }
 async function matInfo(sid) {
@@ -1926,8 +1963,9 @@ async function matInfo(sid) {
     .map(m => ({ ...m, issued: +m.issued, used: m.used == null ? null : +m.used, returned: +m.returned, rate: +m.rate, stock: m.stock == null ? null : +m.stock }));
   const st = ((await q('SELECT mat_state, status FROM services WHERE id=$1', [sid])).rows[0] || {});
   const done = ['Awaiting Payment', 'Resolved', 'Billing'].includes(st.status);
-  const unreturned = done && st.mat_state !== 'returned' ? items.filter(m => m.status === 'issued' && m.issued - (m.used ?? m.issued) - m.returned > 0.0005).map(m => ({ id: m.id, name: m.name, unit: m.unit, qty: MQ(m.issued - (m.used ?? m.issued) - m.returned) })) : [];
-  return { items, state: st.mat_state || null, unreturned };
+  const unreturned = done && !['returned', 'issue'].includes(st.mat_state) ? items.filter(m => m.status === 'issued' && m.issued - (m.used ?? m.issued) - m.returned > 0.0005).map(m => ({ id: m.id, name: m.name, unit: m.unit, qty: MQ(m.issued - (m.used ?? m.issued) - m.returned) })) : [];
+  const issues = (await q(`SELECT *, to_char(recv_date,'YYYY-MM-DD') recv_d FROM svc_mat_issues WHERE service_id=$1 ORDER BY id`, [sid]).catch(() => ({ rows: [] }))).rows.map(x => ({ ...x, qty: +x.qty, recv_qty: +x.recv_qty }));
+  return { items, state: st.mat_state || null, unreturned, issues };
 }
 const matLoad = async (req, res) => {
   await matInit();
@@ -2050,16 +2088,101 @@ app.post('/api/services/:id/materials/return', wrap(async (req, res) => {
   const s = await matLoad(req, res); if (!s) return;
   const m = await matInfo(s.id); if (!m.unreturned.length) return res.status(400).json({ error: 'Nothing to collect' });
   const got = (req.body || {}).qty || {};
-  const parts = [];
+  const parts = [], miss = [];
   for (const x of m.unreturned) {
     const g = got[x.id] !== undefined ? Math.min(MQ(got[x.id]), x.qty) : x.qty, row = m.items.find(i => i.id === x.id);
     if (g > 0) { await q('UPDATE svc_materials SET returned=returned+$2 WHERE id=$1', [x.id, g]); if (row.product_id) await blStockMove(row.product_id, g, 'return', null, `Returned from ticket #${s.ticket_no}`, req.user.name, s.id); }
-    if (g < x.qty) await q('UPDATE svc_materials SET used=COALESCE(used,issued)+$2 WHERE id=$1', [x.id, MQ(x.qty - g)]);   // not returned = counted as used / lost
+    if (g < x.qty) { miss.push(`${x.name} × ${MQ(x.qty - g)}`);   // missing → an Issue: the engineer explains, the ticket can't be resolved till it is closed
+      await q(`INSERT INTO svc_mat_issues(service_id,material_id,product_id,name,unit,qty,created_by) VALUES($1,$2,$3,$4,$5,$6,$7)`, [s.id, x.id, row.product_id || null, x.name, x.unit || null, MQ(x.qty - g), req.user.name]); }
     parts.push(`${x.name} ${g}${g < x.qty ? ` (missing ${MQ(x.qty - g)})` : ''}`);
   }
-  await q(`UPDATE services SET mat_state='returned', mat_returned_at=now(), mat_returned_by=$2 WHERE id=$1`, [s.id, req.user.name]);
+  await q(`UPDATE services SET mat_state=$3, mat_returned_at=now(), mat_returned_by=$2 WHERE id=$1`, [s.id, req.user.name, miss.length ? 'issue' : 'returned']);
   await log(s.id, req.user.name, '📦 Material received back: ' + parts.join(', '));
-  await notify([s.technician_id, s.helper_id], '📦 Material received', `#${s.ticket_no}: admin received ${parts.join(', ')}`, s.id);
+  await notify([s.technician_id, s.helper_id], miss.length ? '🚨 Material missing — give the reason' : '📦 Material received', miss.length ? `#${s.ticket_no}: missing ${miss.join(', ')}. Open Issues and tell why it is missing.` : `#${s.ticket_no}: admin received ${parts.join(', ')}`, s.id);
+  res.json({ ok: true, issues: miss.length });
+}));
+// ---------- 🚨 Material issues: material missing when it came back ----------
+const issPeople = async s => {   // everyone linked to the ticket: engineer, helper, who created it, who gave / received the material
+  const ids = new Set([s.technician_id, s.helper_id, s.created_by].filter(Boolean));
+  const names = (await q(`SELECT DISTINCT n FROM (SELECT added_by n FROM svc_materials WHERE service_id=$1 UNION SELECT mat_returned_by FROM services WHERE id=$1) t WHERE n IS NOT NULL`, [s.id])).rows.map(r => r.n);
+  const rows = (await q(`SELECT id, name, role FROM users WHERE active AND (id=ANY($1::int[]) OR name=ANY($2::text[])) AND role<>$3 ORDER BY (id=$4) DESC, name`, [[...ids], names, SUPER, s.technician_id || 0])).rows;
+  return rows.map(u => ({ ...u, link: u.id === s.technician_id ? 'Engineer' : u.id === s.helper_id ? 'Helper' : u.id === s.created_by ? 'Created the ticket' : 'Gave / received material' }));
+};
+const issLoad = async (req, res) => {
+  await matInit();
+  const i = (await q('SELECT * FROM svc_mat_issues WHERE id=$1', [+req.params.id])).rows[0]; if (!i) { res.status(404).json({ error: 'Not found' }); return null; }
+  const s = (await q(`${SELECT} WHERE s.id=$1`, [i.service_id])).rows[0]; if (!s) { res.status(404).json({ error: 'Not found' }); return null; }
+  if (!brandOK(req.user, s)) { res.status(403).json({ error: 'This ticket belongs to another brand' }); return null; }
+  const mineT = [s.technician_id, s.helper_id].includes(req.user.id);
+  if (!isSuper(req.user) && !matCan(req.user) && !mineT) { res.status(403).json({ error: 'Not allowed' }); return null; }
+  return { i, s, mineT };
+};
+async function issClosed(s, by) {   // last issue closed → material done; a ticket that was only waiting for this is resolved
+  if ((await q(`SELECT 1 FROM svc_mat_issues WHERE service_id=$1 AND status<>'closed' LIMIT 1`, [s.id])).rows.length) return;
+  await q(`UPDATE services SET mat_state='returned' WHERE id=$1 AND mat_state='issue'`, [s.id]);
+  const r = await q(`UPDATE services SET status='Resolved', resolved_on=now(), approval='Approved', mat_wait=false WHERE id=$1 AND mat_wait RETURNING id`, [s.id]);
+  if (r.rows.length) { await log(s.id, by, '✅ Material issue closed — ticket resolved'); await notify([s.technician_id, s.helper_id], 'Job closed', `#${s.ticket_no}: material issue closed — work completed`, s.id); }
+}
+app.get('/api/mat-issues', wrap(async (req, res) => {
+  await matInit();
+  const p = [], w = [], tech = isTech(req.user);
+  if (req.query.status === 'closed') w.push(`i.status='closed'`); else w.push(`i.status<>'closed'`);
+  if (tech || (!matCan(req.user) && !isSuper(req.user))) { p.push(req.user.id); w.push(`(s.technician_id=$${p.length} OR s.helper_id=$${p.length})`); }
+  else { const br = brQ(req) || (req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : 0); if (br) { p.push(br); w.push(`s.brand_id=$${p.length}`); } }
+  const rows = (await q(`SELECT i.*, to_char(i.recv_date,'YYYY-MM-DD') recv_d, s.ticket_no, s.technician_id, s.helper_id, s.created_by, s.status svc_status, s.mat_wait, COALESCE(NULLIF(c.company,''), c.name) customer, c.phone, t.name technician, h.name helper
+    FROM svc_mat_issues i JOIN services s ON s.id=i.service_id LEFT JOIN customers c ON c.id=s.customer_id LEFT JOIN users t ON t.id=s.technician_id LEFT JOIN users h ON h.id=s.helper_id
+    WHERE ${w.join(' AND ')} ORDER BY i.created_at DESC LIMIT 200`, p)).rows.map(x => ({ ...x, qty: +x.qty, recv_qty: +x.recv_qty }));
+  if (isSuper(req.user)) for (const x of rows) if (x.status === 'lost') x.people = await issPeople({ id: x.service_id, technician_id: x.technician_id, helper_id: x.helper_id, created_by: x.created_by });
+  const open = (await q(`SELECT COUNT(*)::int n FROM svc_mat_issues i JOIN services s ON s.id=i.service_id WHERE i.status<>'closed'${tech ? ` AND (s.technician_id=${+req.user.id} OR s.helper_id=${+req.user.id})` : ''}`)).rows[0].n;
+  res.json({ items: rows, open, super: isSuper(req.user), admin: matCan(req.user) || isSuper(req.user) });
+}));
+// engineer / helper (or admin for them) says why it is missing: still with me / found → returns it later; lost → goes to the Super Admin
+app.post('/api/mat-issues/:id/reason', wrap(async (req, res) => {
+  const L = await issLoad(req, res); if (!L) return; const { i, s } = L, b = req.body || {};
+  if (i.status === 'closed') return res.status(400).json({ error: 'This issue is closed' });
+  const kind = b.kind === 'lost' ? 'lost' : 'found', reason = String(b.reason || '').trim().slice(0, 500);
+  if (reason.length < 3) return res.status(400).json({ error: 'Write why the material is missing' });
+  await q(`UPDATE svc_mat_issues SET reason=$2, reason_kind=$3, reason_by=$4, reason_at=now(), status=$5 WHERE id=$1`, [i.id, reason, kind, req.user.name, kind === 'lost' ? 'lost' : 'with_engineer']);
+  await log(s.id, req.user.name, `🚨 Missing ${i.name} × ${+i.qty}: ${kind === 'lost' ? 'lost / missed — sent to Super Admin' : 'will be returned'} — ${reason}`);
+  if (kind === 'lost') { const sups = (await q('SELECT id FROM users WHERE active AND role=$1', [SUPER])).rows.map(r => r.id);
+    await notifyLink(sups, '🚨 Material lost — your decision', `#${s.ticket_no} · ${i.name} × ${+i.qty} · ${req.user.name}: ${reason}`, 'miss').catch(() => {}); }
+  else await notify(await admins(s.brand_id), '🚨 Missing material — engineer will return it', `#${s.ticket_no} · ${i.name} × ${+i.qty} · ${req.user.name}: ${reason}`, s.id);
+  res.json({ ok: true });
+}));
+// office got the missing material back: qty + date → back in stock; closes the issue when all of it is back
+app.post('/api/mat-issues/:id/receive', wrap(async (req, res) => {
+  const L = await issLoad(req, res); if (!L) return; const { i, s } = L, b = req.body || {};
+  if (!matCan(req.user) && !isSuper(req.user)) return res.status(403).json({ error: 'Only the office can receive material' });
+  if (i.status === 'closed') return res.status(400).json({ error: 'This issue is closed' });
+  const left = MQ(+i.qty - +i.recv_qty), g = Math.min(MQ(b.qty), left), today = await todayIST(), d = isDate(b.date) && b.date <= today ? b.date : null;
+  if (g <= 0) return res.status(400).json({ error: 'Enter the quantity received' }); if (!d) return res.status(400).json({ error: 'Choose the date it was received (not in the future)' });
+  if (i.material_id) await q('UPDATE svc_materials SET returned=returned+$2 WHERE id=$1', [i.material_id, g]);
+  if (i.product_id) await blStockMove(i.product_id, g, 'return', null, `Missing material received · ticket #${s.ticket_no}`, req.user.name, s.id);
+  const all = g >= left - 0.0005;
+  await q(`UPDATE svc_mat_issues SET recv_qty=recv_qty+$2, recv_date=$3, status=CASE WHEN $4 THEN 'closed' ELSE status END, outcome=CASE WHEN $4 THEN 'received' ELSE outcome END, decided_by=$5, decided_at=now() WHERE id=$1`, [i.id, g, d, all, req.user.name]);
+  await log(s.id, req.user.name, `📦 Missing ${i.name} received: ${g} on ${d}${all ? ' — issue closed' : ` (${MQ(left - g)} still missing)`}`);
+  if (all) await issClosed(s, req.user.name);
+  res.json({ ok: true, closed: all });
+}));
+// Super Admin: lost material → approve (written off) or cut it from the salary of the people linked to the ticket (this month)
+app.post('/api/mat-issues/:id/decide', wrap(async (req, res) => {
+  if (!isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can decide' });
+  const L = await issLoad(req, res); if (!L) return; const { i, s } = L, b = req.body || {};
+  if (i.status === 'closed') return res.status(400).json({ error: 'This issue is closed' });
+  const left = MQ(+i.qty - +i.recv_qty), people = await issPeople(s), month = (await todayIST()).slice(0, 7);
+  const ded = (Array.isArray(b.deductions) ? b.deductions : []).map(x => ({ user_id: +x.user_id, amount: money(x.amount) })).filter(x => x.amount > 0 && people.some(p => p.id === x.user_id));
+  if (b.deduct && !ded.length) return res.status(400).json({ error: 'Choose the person and enter the amount to cut from salary' });
+  const note = String(b.note || '').trim().slice(0, 300) || null;
+  for (const x of ded) {
+    const u = people.find(p => p.id === x.user_id);
+    await q(`INSERT INTO advances(user_id,kind,amount,deduct_month,note,given_by,given_by_id) VALUES($1,'Material loss',$2,$3,$4,$5,$6)`, [x.user_id, x.amount, month, `Ticket #${s.ticket_no} · ${i.name} × ${left} missing${note ? ' · ' + note : ''}`, req.user.name, req.user.id]);
+    await notify([x.user_id], '💸 Salary deduction — material loss', `₹${x.amount} will be cut from your ${month} salary · #${s.ticket_no} ${i.name} × ${left}${u ? '' : ''}`, s.id);
+  }
+  if (i.material_id) await q('UPDATE svc_materials SET used=COALESCE(used,issued)+$2 WHERE id=$1', [i.material_id, left]);   // gone → counted as used (stock already went out)
+  await q(`UPDATE svc_mat_issues SET status='closed', outcome=$2, deductions=$3, decided_by=$4, decided_at=now(), note=$5 WHERE id=$1`, [i.id, ded.length ? 'deducted' : 'approved', JSON.stringify(ded.map(x => ({ ...x, name: (people.find(p => p.id === x.user_id) || {}).name }))), req.user.name, note]);
+  await log(s.id, req.user.name, ded.length ? `💸 Lost ${i.name} × ${left}: salary cut ${ded.map(x => `${(people.find(p => p.id === x.user_id) || {}).name} ₹${x.amount}`).join(', ')}` : `✅ Lost ${i.name} × ${left}: approved by Super Admin (no salary cut)`);
+  await notify([s.technician_id, s.helper_id].filter(Boolean), ded.length ? '💸 Material loss decided' : '✅ Material loss approved', `#${s.ticket_no} · ${i.name} × ${left}`, s.id);
+  await issClosed(s, req.user.name);
   res.json({ ok: true });
 }));
 // tickets whose unused material is still with the engineer
@@ -2135,6 +2258,10 @@ async function workBillMake(s, b, u) {
   const kind = ['Service Report', 'Bill of Material', 'Supply of Material', 'Quotation'].includes(b.doc_kind) ? b.doc_kind : 'Service Report';
   await q(`UPDATE services SET bill_items=$2, bill_total=$3, bill_no=$4, bill_state='Billed', billed_at=now(), bill_note=COALESCE(bill_note,$5), bill_kind=$6, bill_discount=$7, rep_token=COALESCE(rep_token,$8) WHERE id=$1`,
     [s.id, JSON.stringify(items), total, no, free ? 'Free service' : null, kind, disc, coPrefix() + crypto.randomBytes(12).toString('base64url')]);
+  {   // customer's feedback, given under their signature
+    const st = v => Number.isInteger(+v) && +v >= 1 && +v <= 5 ? +v : null;
+    await q('UPDATE services SET rating_co=$2, rating_eng=$3, rating_svc=$4 WHERE id=$1', [s.id, st(b.rating_co), st(b.rating_eng), ['Good', 'Bad'].includes(b.rating_svc) ? b.rating_svc : null]);
+  }
   for (const [k, st] of [['sign_tech', 'SignTech'], ['sign_cust', 'SignCust']]) {
     const m = /^data:(image\/png);base64,([A-Za-z0-9+/=]+)$/.exec(b[k] || ''); if (!m) continue;
     const buf = Buffer.from(m[2], 'base64'); if (buf.length > 1.5e6) continue;
@@ -2144,9 +2271,40 @@ async function workBillMake(s, b, u) {
   await log(s.id, u.name, `🧾 ${kind} #${no} made on site · ₹${total}${disc ? ` (after ₹${disc} approved discount)` : ''} · signed by engineer and customer`);
   return { no, total };
 }
+const svcRepCfg = async () => { try { return JSON.parse(((await q(`SELECT v FROM settings WHERE k='svc_rep_cfg'`)).rows[0] || {}).v || '{}') || {}; } catch (e) { return {}; } };
+const svcRepFor = (cfg, brandId) => { const all = cfg.all || {}, b = (cfg.brands || {})[brandId] || {}; return { phone: b.phone || all.phone || '', text: b.text || all.text || '', review_url: b.review_url || all.review_url || '', wa: b.wa || all.wa || '' }; };
+app.get('/api/svc-report-cfg', wrap(async (req, res) => {
+  if (!isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin' });
+  await initWA().catch(() => {}); const C = await waCfg().catch(() => ({ numbers: [] }));
+  res.json({ ...(await svcRepCfg()), numbers: (C.numbers || []).filter(n => n.enabled).map(n => ({ key: n.key, label: n.label || (n.purpose === 'service' ? 'Service' : 'Sales') + (n.number ? ' · ' + n.number : ''), purpose: n.purpose, brand_id: n.brand_id, ready: !!waReady(n) })) });
+}));
+app.put('/api/svc-report-cfg', wrap(async (req, res) => {
+  if (!isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can change this' });
+  const b = req.body || {}, one = x => ({ phone: String((x || {}).phone || '').trim().slice(0, 40), text: String((x || {}).text || '').trim().slice(0, 300), review_url: /^https:\/\/\S+$/.test(String((x || {}).review_url || '').trim()) ? String(x.review_url).trim().slice(0, 500) : '', wa: String((x || {}).wa || '').trim().slice(0, 40) });
+  const v = { all: one(b.all), brands: {} }; for (const [k, x] of Object.entries(b.brands || {})) if (+k) v.brands[+k] = one(x);
+  await q(`INSERT INTO settings(k,v) VALUES('svc_rep_cfg',$1) ON CONFLICT (k) DO UPDATE SET v=excluded.v`, [JSON.stringify(v)]); res.json({ ok: true, cfg: v });
+}));
+// Super Admin approves the customer's rating → the report gets a "Review us on Google" button and a ready WhatsApp message
+app.post('/api/services/:id/review', wrap(async (req, res) => {
+  if (!isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can approve' });
+  await matInit(); const s = (await q(`${SELECT} WHERE s.id=$1`, [+req.params.id])).rows[0]; if (!s) return res.status(404).json({ error: 'Not found' });
+  if (!s.rating_co) return res.status(400).json({ error: 'The customer has not rated this service' });
+  const ok = (req.body || {}).approve !== false;
+  await q('UPDATE services SET review_ok=$2, review_by=$3, review_at=now() WHERE id=$1', [s.id, ok, req.user.name]);
+  await log(s.id, req.user.name, ok ? `⭐ Customer rating approved for Google review (${s.rating_co}/5)` : '⭐ Google review not asked');
+  const R = svcRepFor(await svcRepCfg(), s.brand_id);
+  res.json({ ok: true, review_url: R.review_url, link: s.rep_token ? `${req.protocol}://${req.get('host')}/sr/${s.rep_token}` : null });
+}));
 app.get('/api/services/:id/workbill', wrap(async (req, res) => {
   const s = await mine(req, res); if (!s) return;
   res.set('Content-Type', 'text/html; charset=utf-8').send(await workBillHTML(s));
+}));
+// an earlier ticket of the same customer, opened from the ticket being worked on (engineer allocated to this customer)
+app.get('/api/services/:id/prev/:pid/report', wrap(async (req, res) => {
+  const s = await mine(req, res); if (!s) return;
+  const p = (await q(`${SELECT} WHERE s.id=$1`, [+req.params.pid])).rows[0];
+  if (!p || !s.customer_id || p.customer_id !== s.customer_id) return res.status(404).send('Not found');
+  res.set('Content-Type', 'text/html; charset=utf-8').send(await workBillHTML(p));
 }));
 // the customer's link (no login): /sr/<token> — sent on WhatsApp after the bill is made
 app.get('/sr/:token', wrap(async (req, res) => {
@@ -2160,44 +2318,57 @@ async function workBillHTML(s) {
   const sv = (await q('SELECT * FROM services WHERE id=$1', [s.id])).rows[0];
   const sig = (await q(`SELECT stage, caption, mime, data, created_at FROM service_photos WHERE service_id=$1 AND stage IN ('SignTech','SignCust')`, [s.id])).rows, S = {};
   sig.forEach(x => { S[x.stage] = x; });
-  const br = await q('SELECT legal_name, gstin, address, phone, email, logo, logo_mime FROM bl_brand WHERE brand_id=$1', [sv.brand_id]).then(r => r.rows[0] || {}).catch(() => ({}));
+  // the branch of the ticket (or of its engineer); its logo, seal and signature as on its bills
+  const tb = sv.brand_id || ((await q('SELECT COALESCE(brand_id,pay_brand_id) b FROM users WHERE id=$1', [sv.technician_id || 0]).catch(() => ({ rows: [] }))).rows[0] || {}).b || null;
+  let br = await q(`SELECT p.*, b.name bname FROM bl_brand p LEFT JOIN brands b ON b.id=p.brand_id WHERE p.brand_id=$1`, [tb]).then(r => r.rows[0]).catch(() => null);
+  if (!br || !br.seal) {   // no seal for that branch: the branch that has one (only when there is just one branch with a seal)
+    const alt = await q(`SELECT p.*, b.name bname FROM bl_brand p LEFT JOIN brands b ON b.id=p.brand_id WHERE p.seal IS NOT NULL ORDER BY p.brand_id`).then(r => r.rows).catch(() => []);
+    if (!br && alt.length) br = alt[0]; else if (br && alt.length === 1) br = { ...br, seal: alt[0].seal, seal_mime: alt[0].seal_mime, sign: br.sign || alt[0].sign, sign_mime: br.sign ? br.sign_mime : alt[0].sign_mime };
+  }
+  br = br || {};
+  const R2 = svcRepFor(await svcRepCfg(), tb);
   const mat = await matInfo(s.id), items = Array.isArray(sv.bill_items) ? sv.bill_items : [], total = Math.round((items.reduce((t, i) => t + (+i.q || 0) * (+i.r || 0), 0) - (+sv.bill_discount || 0)) * 100) / 100;
   const E = v => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const R = n => '₹' + (+n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const when = d => d ? new Date(d).toLocaleString('en-IN', { timeZone: TZ, dateStyle: 'medium', timeStyle: 'short' }) : '';
+  const when = d => d ? new Date(d).toLocaleString('en-IN', { timeZone: TZ, dateStyle: 'medium', timeStyle: 'short' }) : '—';
+  const img64 = (buf, mime) => buf ? `data:${mime || 'image/png'};base64,${buf.toString('base64')}` : '';
   const img = x => x ? `<img src="data:${x.mime};base64,${x.data.toString('base64')}" alt="">` : '<div class="nosig">Not signed</div>';
-  const pay = sv.billing_type === 'Free' ? 'Free service' : sv.billing_type === 'Pay Later' ? 'Pay later — to be collected by the office' : sv.billing_type === 'Paid' ? `Paid on site · ${sv.pay_mode || ''} ${R((+sv.amount_received || 0) + (+sv.bank_amount || 0))}` : sv.status === 'Resolved' ? 'Paid' : 'Payment pending';
-  const left = mat.unreturned, kind = sv.bill_kind || 'Service Report', noGst = sv.bill_gst === false, disc = +sv.bill_discount || 0;
-  const paidNow = (+sv.amount_received || 0) + (+sv.bank_amount || 0);
+  const free = sv.billing_type === 'Free';
+  const pay = free ? 'Free service' : sv.billing_type === 'Pay Later' ? 'Pay later — the office will collect' : sv.billing_type === 'Paid' ? `Paid on site · ${sv.pay_mode || ''}` : sv.status === 'Resolved' ? 'Paid' : 'Payment pending';
+  const kind = sv.bill_kind || 'Service Report', noGst = sv.bill_gst === false, disc = +sv.bill_discount || 0;
+  const paidNow = (+sv.amount_received || 0) + (+sv.bank_amount || 0), bal = Math.round((total - paidNow) * 100) / 100;
+  const sub = free ? 'FREE SERVICE' : noGst ? 'BILL OF SUPPLY' : 'REGULAR BILL';
+  const qtyRows = items.filter(i => !(i.svc || i.d === 'Service charge')).map(i => `<tr><td>${E(i.d)}</td><td>${+i.q || 0}</td></tr>`).join('');
+  const star = n => n ? `<span class="stars">${'★'.repeat(n)}<i>${'★'.repeat(5 - n)}</i></span> <b>${n}/5</b>` : '<span class="m">—</span>';
+  const fb = sv.rating_co || sv.rating_eng || sv.rating_svc;
+  const sealImg = br.seal ? `<img class="sealimg" src="${img64(br.seal, br.seal_mime)}" alt="Seal">` : '', signImg = br.sign ? `<img class="signimg" src="${img64(br.sign, br.sign_mime)}" alt="Signature">` : '';
+  const coName = br.legal_name || br.bname || s.brand || '';
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${E(kind)} #${E(sv.bill_no || '')} · Ticket #${s.ticket_no}</title>
-<style>body{font-family:-apple-system,Segoe UI,Arial,sans-serif;margin:0;background:#f4f2ee;color:#1d1d20}.pg{max-width:760px;margin:18px auto;background:#fff;border-radius:14px;padding:26px 28px;box-shadow:0 6px 24px rgba(0,0,0,.08)}
-.ttl{text-align:center;font-size:24px;font-weight:900;letter-spacing:.14em;margin:0 0 14px;color:#1d1d20}.ttl small{display:block;font-size:11px;letter-spacing:.08em;color:#999;font-weight:600;margin-top:2px}.sum td{font-size:14px}.sum .dsc td{color:#0f7b3f}.bal td{font-weight:700;color:#b3261e}
-.hd{display:flex;gap:14px;align-items:center;border-bottom:3px solid #e3aa2b;padding-bottom:14px}.hd img{max-height:56px;max-width:140px}.hd h1{margin:0;font-size:22px}.m{color:#666;font-size:13px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px}.bx{background:#faf8f3;border-radius:10px;padding:12px 14px}.bx small{display:block;color:#888;font-size:11px;text-transform:uppercase;letter-spacing:.06em;margin-bottom:4px}
-table{width:100%;border-collapse:collapse;margin-top:18px}th,td{padding:9px 8px;border-bottom:1px solid #eee;text-align:left;font-size:14px}th{font-size:11.5px;color:#777;text-transform:uppercase;letter-spacing:.05em}td:nth-child(n+2),th:nth-child(n+2){text-align:right}.tot td{font-weight:800;font-size:17px;border-bottom:0}
-.sig{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:22px}.sig div.s{border:1px dashed #ccc;border-radius:10px;padding:8px;text-align:center}.sig img{max-width:100%;height:90px;object-fit:contain}.sig b{display:block;font-size:13px;margin-top:4px}.nosig{height:90px;display:grid;place-items:center;color:#aaa}
-.left{margin-top:16px;border:1px solid #f0c36d;background:#fff8e6;border-radius:10px;padding:10px 14px;font-size:13.5px}.pay{margin-top:12px;font-weight:700}.btn{display:inline-block;margin:14px auto 0;background:#1d1d20;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;cursor:pointer}
-@media print{body{background:#fff}.pg{box-shadow:none;margin:0;border-radius:0}.np{display:none}}@media(max-width:560px){.two,.sig{grid-template-columns:1fr}.pg{padding:18px;margin:0;border-radius:0}th,td{padding:8px 4px;font-size:13px}}</style></head><body><div class="pg">
-<h2 class="ttl">${E(kind.toUpperCase())}<small>${noGst ? 'BILL OF SUPPLY · without GST' : 'TAX INVOICE · with GST'}</small></h2>
-<div class="hd">${br.logo ? `<img src="data:${br.logo_mime};base64,${br.logo.toString('base64')}" alt="">` : ''}<div><h1>${E(br.legal_name || s.brand || '')}</h1><div class="m">${E(br.address || '')}${br.phone ? ' · ' + E(br.phone) : ''}${br.gstin ? ' · GSTIN ' + E(br.gstin) : ''}</div></div></div>
-<div class="two"><div class="bx"><small>${E(kind)}</small><b>#${E(sv.bill_no || '—')}</b> · Ticket #${s.ticket_no}<div class="m">${when(sv.billed_at || sv.work_done_on || new Date())}</div><div class="m">Engineer: ${E(s.technician || '')}${s.helper ? ' + ' + E(s.helper) : ''}</div></div>
-<div class="bx"><small>Customer</small><b>${E(s.customer || '')}</b>${s.customer_company ? `<div>${E(s.customer_company)}</div>` : ''}<div class="m">${E(s.phone || '')}</div><div class="m">${E(s.address || '')}</div></div></div>
-<div class="m" style="margin-top:12px">${E(s.service_type || '')} · ${E(s.request_details || '')}${sv.completion_note ? '<br>Work done: ' + E(sv.completion_note) : ''}</div>
-${(() => { const gl = items.map(i => { const q2 = +i.q || 0, ex = i.ex != null ? +i.ex : +i.r, amt = q2 * (+i.r || 0), tx = i.tax != null ? +i.tax : 0, taxable = Math.round(q2 * ex * 100) / 100; return { ...i, q2, ex, amt, tx, taxable, gst: Math.round((amt - taxable) * 100) / 100, sv: !!i.svc || i.d === 'Service charge' }; });
-  const T = gl.reduce((a, x) => ({ taxable: a.taxable + x.taxable, gst: a.gst + x.gst, prod: a.prod + (x.sv ? 0 : x.taxable), chg: a.chg + (x.sv ? x.taxable : 0) }), { taxable: 0, gst: 0, prod: 0, chg: 0 });
-  const C = noGst ? 3 : 4, row = (l, v, c = '') => `<tr class="${c}"><td colspan="${C}">${l}</td><td>${v}</td></tr>`;
-  const head = noGst ? '<th>Product / work</th><th>Qty</th><th>Rate</th><th>Amount</th>' : '<th>Product / work</th><th>Qty</th><th>Rate (excl. GST)</th><th>GST</th><th>Amount</th>';
-  const body = gl.map(i => noGst ? `<tr><td>${E(i.d)}</td><td>${i.q2}</td><td>${R(i.ex)}</td><td>${R(i.amt)}</td></tr>`
-    : `<tr><td>${E(i.d)}</td><td>${i.q2}</td><td>${R(i.ex)}</td><td>${i.tax != null ? `${i.tx}%<div class="m">${R(i.gst)}</div>` : '—'}</td><td>${R(i.amt)}</td></tr>`).join('') || `<tr><td colspan="${C + 1}" class="m">No products used</td></tr>`;
-  const dr = sv.disc_req && sv.disc_req.status === 'approved' ? sv.disc_req : null, bal = Math.round((total - paidNow) * 100) / 100;
-  return `<table><tr>${head}</tr>${body}</table><table class="sum">
-${row('Products / material total', R(T.prod))}${row('Service charge', R(T.chg))}
-${noGst ? '' : row('Taxable value', R(T.taxable)) + (T.gst > 0.004 ? row('CGST', R(T.gst / 2)) + row('SGST', R(T.gst / 2)) : '')}
-${disc > 0 ? row(`Discount${dr && dr.decided_by ? ` <span class="m">(approved by ${E(dr.decided_by)})</span>` : ''}`, '− ' + R(disc), 'dsc') : ''}
-<tr class="tot"><td colspan="${C}">Total${noGst ? '' : ' (incl. GST)'}</td><td>${R(total)}</td></tr>
-${sv.billing_type === 'Paid' ? row('Received', R(paidNow)) + (bal > 0.004 ? row('Balance', R(bal), 'bal') : '') : ''}</table>`; })()}<div class="pay">${E(pay)}</div>
-${left.length ? `<div class="left">📦 <b>Material not used</b> (returned to the office): ${left.map(x => `${E(x.name)} × ${x.qty}`).join(', ')}</div>` : ''}
+<style>*{box-sizing:border-box}body{font-family:-apple-system,Segoe UI,Arial,sans-serif;margin:0;background:#f4f2ee;color:#1d1d20;-webkit-print-color-adjust:exact;print-color-adjust:exact}.pg{max-width:780px;margin:18px auto;background:#fff;border-radius:14px;padding:26px 28px;box-shadow:0 6px 24px rgba(0,0,0,.08)}
+.hd{display:flex;gap:18px;align-items:center;border-bottom:3px solid #e3aa2b;padding-bottom:14px}.hd .lg{max-height:96px;max-width:240px;object-fit:contain}.hd h1{margin:0;font-size:22px}.m{color:#666;font-size:13px}
+.ttl{text-align:center;font-size:22px;font-weight:900;letter-spacing:.14em;margin:16px 0 4px}.ttl small{display:block;font-size:12px;letter-spacing:.12em;color:#8a6d1a;font-weight:800;margin-top:3px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}.bx{background:#faf8f3;border-radius:10px;padding:12px 14px}.bx small{display:block;color:#888;font-size:11px;text-transform:uppercase;letter-spacing:.06em;margin-bottom:4px}
+.tl{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:14px}.tl div{border:1px solid #eee;border-radius:10px;padding:8px 10px}.tl small{display:block;color:#888;font-size:10.5px;text-transform:uppercase;letter-spacing:.05em}.tl b{font-size:12.5px}
+table{width:100%;border-collapse:collapse;margin-top:14px}th,td{padding:8px;border-bottom:1px solid #eee;text-align:left;font-size:14px}th{font-size:11.5px;color:#777;text-transform:uppercase;letter-spacing:.05em}td:last-child,th:last-child{text-align:right}.tot td{font-weight:800;font-size:16px;border-bottom:0}.dsc td{color:#0f7b3f}.bal td{font-weight:700;color:#b3261e}
+.fb{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:14px}.fb div{background:#faf8f3;border-radius:10px;padding:10px 12px}.fb small{display:block;color:#888;font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:3px}.stars{color:#e3a21a;font-size:17px;letter-spacing:1px}.stars i{color:#ddd;font-style:normal}
+.sig{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:18px}.sig div.s{border:1px dashed #ccc;border-radius:10px;padding:8px;text-align:center}.sig img{max-width:100%;height:84px;object-fit:contain}.sig b{display:block;font-size:13px;margin-top:4px}.nosig{height:84px;display:grid;place-items:center;color:#aaa}
+.auth{display:flex;justify-content:flex-end;margin-top:14px}.auth .a{text-align:center;min-width:210px}.auth .im{display:flex;justify-content:center;align-items:flex-end;gap:4px;min-height:60px}.auth .sealimg{width:110px;height:110px;object-fit:contain}.auth .signimg{max-height:56px;max-width:160px;object-fit:contain;margin-bottom:8px}.auth b{display:block;border-top:1px solid #ccc;padding-top:6px;font-size:13px}.auth small{color:#777;font-size:11.5px}
+.pay{margin-top:10px;font-weight:700}.foot{margin-top:18px;border-top:2px solid #f0e2bd;padding-top:12px;text-align:center;font-size:13.5px;color:#444}.foot b{color:#1d1d20;font-size:15px}.gr{display:inline-block;margin-top:10px;background:#1a73e8;color:#fff;text-decoration:none;border-radius:999px;padding:9px 18px;font-weight:700;font-size:14px}
+.btn{display:inline-block;margin:14px auto 0;background:#1d1d20;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;cursor:pointer}
+@media print{body{background:#fff}.pg{box-shadow:none;margin:0;border-radius:0;max-width:none}.np{display:none}}@media(max-width:560px){.two,.sig{grid-template-columns:1fr}.tl{grid-template-columns:1fr 1fr}.fb{grid-template-columns:1fr}.pg{padding:16px;margin:0;border-radius:0}.hd .lg{max-height:76px;max-width:170px}th,td{padding:7px 4px;font-size:13px}}</style></head><body><div class="pg">
+<div class="hd">${br.logo ? `<img class="lg" src="${img64(br.logo, br.logo_mime)}" alt="">` : ''}<div><h1>${E(coName)}</h1><div class="m">${E(br.address || '')}${br.phone ? ' · ' + E(br.phone) : ''}${br.gstin && !noGst ? ' · GSTIN ' + E(br.gstin) : ''}</div></div></div>
+<h2 class="ttl">${E(kind.toUpperCase())}<small>${sub}</small></h2>
+<div class="two"><div class="bx"><small>${E(kind)}</small><b>#${E(sv.bill_no || '—')}</b> · Ticket #${s.ticket_no}<div class="m">${E(s.service_type || '')}</div><div class="m">Engineer: <b style="color:#1d1d20">${E(s.technician || '—')}</b>${s.helper ? ' · Helper: ' + E(s.helper) : ''}</div></div>
+<div class="bx"><small>Customer</small><b>${E(s.customer || '')}</b>${s.customer_company ? `<div>${E(s.customer_company)}</div>` : ''}<div class="m">📞 ${E(s.phone || '—')}</div>${s.email ? `<div class="m">${E(s.email)}</div>` : ''}<div class="m">${E([s.address, s.city].filter(Boolean).join(', '))}</div></div></div>
+<div class="tl"><div><small>Ticket created</small><b>${when(sv.submitted_on)}</b></div><div><small>Assigned</small><b>${when(sv.assigned_on)}</b></div><div><small>Work started</small><b>${when(sv.work_started_on)}</b></div><div><small>Finished</small><b>${when(sv.work_done_on || sv.billed_at)}</b></div></div>
+${s.request_details || sv.completion_note ? `<div class="bx" style="margin-top:12px">${s.request_details ? `<small>Complaint / request</small><div>${E(s.request_details)}</div>` : ''}${sv.completion_note ? `<small style="margin-top:8px">Work done</small><div>${E(sv.completion_note)}</div>` : ''}</div>` : ''}
+<table><tr><th>Material used</th><th>Qty</th></tr>${qtyRows || '<tr><td colspan="2" class="m">No material used</td></tr>'}</table>
+${free ? '' : `<table>${disc > 0 ? `<tr class="dsc"><td>Discount</td><td>− ${R(disc)}</td></tr>` : ''}<tr class="tot"><td>Total amount${noGst ? '' : ' (incl. GST)'}</td><td>${R(total)}</td></tr>
+${sv.billing_type === 'Paid' ? `<tr><td>Received</td><td>${R(paidNow)}</td></tr>${bal > 0.004 ? `<tr class="bal"><td>Balance</td><td>${R(bal)}</td></tr>` : ''}` : ''}</table>`}<div class="pay">${E(pay)}</div>
+${fb ? `<div class="fb"><div><small>Rating for ${E(coName || 'the company')}</small>${star(sv.rating_co)}</div><div><small>Rating for the engineer</small>${star(sv.rating_eng)}</div><div><small>Service was</small><b style="color:${sv.rating_svc === 'Bad' ? '#b3261e' : '#0f7b3f'}">${sv.rating_svc === 'Bad' ? '👎 Bad' : sv.rating_svc === 'Good' ? '👍 Good' : '—'}</b></div></div>` : ''}
 <div class="sig"><div class="s">${img(S.SignTech)}<b>Engineer · ${E((S.SignTech || {}).caption || s.technician || '')}</b></div><div class="s">${img(S.SignCust)}<b>Customer · ${E((S.SignCust || {}).caption || s.customer || '')}</b></div></div>
+<div class="auth"><div class="a"><div class="im">${sealImg}${signImg}</div><b>For ${E(coName)}</b>${br.sign_name ? `<small>${E(br.sign_name)}</small><br>` : ''}<small>Authorised signatory</small></div></div>
+${R2.phone || R2.text || (sv.review_ok && R2.review_url) ? `<div class="foot">${R2.text ? E(R2.text) : 'If you face any issue with this service, please call us'}${R2.phone ? `<br><b>📞 ${E(R2.phone)}</b>` : ''}${sv.review_ok && R2.review_url ? `<div class="np"><a class="gr" href="${E(R2.review_url)}" target="_blank" rel="noopener">⭐ Review us on Google</a></div>` : ''}</div>` : ''}
 <div class="np" style="text-align:center"><button class="btn" onclick="print()">🖨 Print / Save PDF</button></div></div></body></html>`;
 }
 // ---------- 🏦 Accounts: closing balance of every cash / bank account + one timeline of money in and out ----------
@@ -2585,6 +2756,7 @@ async function monthFor(u, m, today, start, off) {
     if (r && r.marked_by && !['Present'].includes(r.status)) code = { 'Half Day': 'half', Absent: 'absent', 'Week Off': 'off', Holiday: 'holiday' }[r.status] || 'present';
     else if (HOL[d] && !(r && r.check_in)) code = 'holiday';
     else if (lv && lv.company && !(r && r.check_in)) code = 'holiday';   // leave given by the company (festival etc.) — not counted
+    else if (lv && lv.session && !sun) code = 'leave-half';   // half-day leave
     else if (lv && !sun && !(r && r.check_in)) code = 'leave';
     else if (pm.length) code = pm.some(x => x.session === 'Morning') ? (pm.some(x => x.session === 'Evening') ? 'perm-both' : 'perm-m') : 'perm-e';
     else if (r) code = r.status === 'Half Day' ? 'half' : r.status === 'Absent' ? 'absent' : 'present';
@@ -2602,7 +2774,7 @@ async function monthFor(u, m, today, start, off) {
     return { d, sun, code, pending: !!pend, pend_kind: pend ? pend.kind : null, in: istHM(inT), out: istHM(r && r.check_out), in24: ist24(inT), out24: ist24(r && r.check_out),
       hours: +hrs(inT, r && r.check_out).toFixed(2), late, ot, in_dist: r ? r.in_dist : null, out_dist: r ? r.out_dist : null,
       status: r ? r.status : null, note: r ? r.note : null, by: r ? r.marked_by : null,
-      holiday: HOL[d] || (lv && lv.company ? (lv.reason || 'Company leave') : null), leave: lv && !lv.company ? (lv.leave_type || 'Leave') : null, perm: pm.map(x => ({ session: x.session, from: x.from_time, to: x.to_time, company: !!x.company, reason: x.company ? x.reason : undefined })), counts: d >= first && d <= today };
+      holiday: HOL[d] || (lv && lv.company ? (lv.reason || 'Company leave') : null), leave: lv && !lv.company ? (lv.leave_type || 'Leave') + (lv.session ? ` · half day (${lv.session.toLowerCase()})` : '') : null, perm: pm.map(x => ({ session: x.session, from: x.from_time, to: x.to_time, company: !!x.company, reason: x.company ? x.reason : undefined })), counts: d >= first && d <= today };
   });
   const S = { present: 0, half: 0, absent: 0, leave: 0, perm_m: 0, perm_e: 0, off: 0, working: 0, late: 0, hours: 0, ot_min: 0 };
   for (const x of out) {
@@ -2612,6 +2784,7 @@ async function monthFor(u, m, today, start, off) {
     if (x.code === 'half') S.half++;
     if (x.code === 'absent') S.absent++;
     if (x.code === 'leave') S.leave++;
+    if (x.code === 'leave-half') { S.leave += 0.5; if (x.in) S.present += 0.5; }
     if (x.code === 'off' || x.code === 'holiday') S.off++;
     if (x.perm.some(p => p.session === 'Morning')) S.perm_m++;
     if (x.perm.some(p => p.session === 'Evening')) S.perm_e++;
@@ -2769,7 +2942,7 @@ const LSELR = `SELECT r.*, to_char(r.from_date,'YYYY-MM-DD') from_date, to_char(
   FROM leave_requests r JOIN users u ON u.id=r.user_id LEFT JOIN customers c ON c.id=r.customer_id`;
 const reqWhen = r => r.kind === 'WeekOff' ? `week off on ${fdIN(r.from_date)} instead of the usual day that week` : r.kind === 'Permission' ? `${r.session} permission on ${fdIN(r.from_date)}${r.from_time ? ` (${r.from_time}${r.to_time ? '–' + r.to_time : ''})` : ''}`
   : r.kind === 'Attendance' ? `attendance on ${fdIN(r.from_date)}: ${[r.from_time && 'in ' + r.from_time, r.to_time && 'out ' + r.to_time].filter(Boolean).join(', ')}`
-  : `${r.leave_type || 'Leave'} ${fdIN(r.from_date)}${r.to_date !== r.from_date ? ' → ' + fdIN(r.to_date) : ''}`;
+  : `${r.leave_type || 'Leave'}${r.session ? ` (half day · ${r.session.toLowerCase()})` : ''} ${fdIN(r.from_date)}${r.to_date !== r.from_date ? ' → ' + fdIN(r.to_date) : ''}`;
 const t12s = t => { const [h, m] = String(t || '0:0').split(':').map(Number); return `${(h % 12) || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
 const fdIN = d => new Date(d + 'T12:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', weekday: 'short' });
 app.get('/api/leave', wrap(async (req, res) => {
@@ -2782,7 +2955,8 @@ app.get('/api/leave', wrap(async (req, res) => {
 }));
 app.post('/api/leave', wrap(async (req, res) => {
   const b = req.body || {}, kind = KINDS.includes(b.kind) ? b.kind : 'Leave', reason = String(b.reason || '').trim().slice(0, 500), today = await todayIST();
-  const from = b.from_date, to = kind === 'Leave' ? (b.to_date || b.from_date) : b.from_date;
+  const halfLv = kind === 'Leave' && ['First half', 'Second half'].includes(b.half) ? b.half : null;
+  const from = b.from_date, to = kind === 'Leave' && !halfLv ? (b.to_date || b.from_date) : b.from_date;
   if (!isDate(from) || !isDate(to)) return res.status(400).json({ error: 'Choose the date' });
   if (to < from) return res.status(400).json({ error: 'The end date is before the start date' });
   if ((new Date(to) - new Date(from)) / 864e5 > 60) return res.status(400).json({ error: 'A leave can be at most 60 days. Apply in parts.' });
@@ -2811,9 +2985,9 @@ app.post('/api/leave', wrap(async (req, res) => {
     if (wday(from) === R.week_off) return res.status(400).json({ error: `${WDN[R.week_off]} is already your week off` });
     if ((await q(`SELECT 1 FROM leave_requests WHERE user_id=$1 AND kind='WeekOff' AND status IN ('Pending','Approved') AND from_date BETWEEN $2 AND $3`, [req.user.id, dAdd(from, -((wday(from) + 6) % 7)), dAdd(from, 6 - ((wday(from) + 6) % 7))])).rows.length)
       return res.status(409).json({ error: 'You already changed your week off for that week' });
-  } else lt = LEAVE_TYPES.includes(b.leave_type) ? b.leave_type : 'Casual Leave';
+  } else { lt = LEAVE_TYPES.includes(b.leave_type) ? b.leave_type : 'Casual Leave'; session = halfLv; }
   const clash = (await q(`SELECT kind, session, to_char(from_date,'DD Mon') f FROM leave_requests WHERE user_id=$1 AND status IN ('Pending','Approved') AND from_date<=$3 AND to_date>=$2
-    AND $4<>'WeekOff' AND kind<>'WeekOff' AND (CASE WHEN $4='Attendance' THEN kind='Attendance' AND status='Pending' ELSE kind<>'Attendance' AND (kind='Leave' OR $4='Leave' OR session=$5) END) LIMIT 1`, [req.user.id, from, to, kind, session])).rows[0];
+    AND $4<>'WeekOff' AND kind<>'WeekOff' AND (CASE WHEN $4='Attendance' THEN kind='Attendance' AND status='Pending' ELSE kind<>'Attendance' AND (((kind='Leave' OR $4='Leave') AND NOT (kind='Leave' AND $4='Leave' AND session IS NOT NULL AND $5::text IS NOT NULL AND session<>$5 AND session LIKE '%half')) OR session=$5) END) LIMIT 1`, [req.user.id, from, to, kind, session])).rows[0];
   if (clash) return res.status(409).json({ error: `You already have a ${clash.kind.toLowerCase()}${clash.session ? ' (' + clash.session + ')' : ''} request on ${clash.f}` });
   const r = await q(`INSERT INTO leave_requests(user_id,kind,leave_type,session,from_date,to_date,from_time,to_time,reason,lat,lng,distance,customer_id,place,accuracy) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
     [req.user.id, kind, lt, session, from, to, ft, tt, reason, lat, lng, dist, custId, place, acc]);
@@ -2902,19 +3076,20 @@ async function permMigrate() {
 }
 // lead sources & interests can be changed (Leads → ⚙ Sources & interests)
 async function loadLeadLists() {
-  for (const [k, arr, def] of [['lead_sources', ST().LEAD_SOURCES, LEAD_SOURCES_DEF], ['lead_interests', ST().LEAD_INTERESTS, LEAD_INTERESTS_DEF]]) {
+  for (const [k, arr, def] of [['lead_sources', ST().LEAD_SOURCES, LEAD_SOURCES_DEF], ['lead_interests', ST().LEAD_INTERESTS, LEAD_INTERESTS_DEF], ['call_reasons', ST().CALL_REASONS, CALL_REASONS_DEF]]) {
     let v = null; try { v = JSON.parse(((await q('SELECT v FROM settings WHERE k=$1', [k])).rows[0] || {}).v || 'null'); } catch (e) { v = null; }
     arr.splice(0, arr.length, ...(Array.isArray(v) && v.length ? v : def));
-    if (!arr.includes('Other')) arr.push('Other');
+    if (k !== 'call_reasons' && !arr.includes('Other')) arr.push('Other');
   }
 }
 app.put('/api/lead-lists', need('lead_lists'), wrap(async (req, res) => {
   const clean = l => [...new Set((Array.isArray(l) ? l : []).map(x => String(x || '').trim().slice(0, 60)).filter(Boolean))].slice(0, 60);
   const b = req.body || {}, src = clean(b.sources), int = clean(b.interests);
   if (!src.length || !int.length) return res.status(400).json({ error: 'Keep at least one in each list' });
+  if (Array.isArray(b.call_reasons)) await q(`INSERT INTO settings(k,v) VALUES('call_reasons',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(clean(b.call_reasons))]);
   await q(`INSERT INTO settings(k,v) VALUES('lead_sources',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(src)]);
   await q(`INSERT INTO settings(k,v) VALUES('lead_interests',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(int)]);
-  await loadLeadLists(); res.json({ ok: true, sources: ST().LEAD_SOURCES, interests: ST().LEAD_INTERESTS });
+  await loadLeadLists(); res.json({ ok: true, sources: ST().LEAD_SOURCES, interests: ST().LEAD_INTERESTS, call_reasons: ST().CALL_REASONS });
 }));
 async function initChat() {
   await permMigrate(); await loadLeadLists();
@@ -3540,6 +3715,71 @@ app.get('/api/projects/:id', wrap(async (req, res) => {
   res.set('Cache-Control', 'no-store').json({ ...p, start_date: p.start_d, due_date: p.due_d, statuses: PSTAT, unread: ur, recent: lm.map(m => ({ who: m.user_id === req.user.id ? 'You' : m.user_name, text: preview(m), at: m.created_at })), team: await projTeam(p.id), tasks: tasks.map(t => ({ ...t, due_date: t.due_d })), lead, activity,
     can_edit: projEdit(req.user), can_team: isSuper(req.user), creator: (await q('SELECT name FROM users WHERE id=$1', [p.created_by])).rows[0]?.name || '' });
 }));
+// everything we have done for this project's customer: services, reports, quotations, invoices
+async function projHist(p) {
+  const ph = String(p.phone || '').replace(/\D/g, '').slice(-10);
+  const lead = p.lead_id ? (await q('SELECT phone FROM leads WHERE id=$1', [p.lead_id])).rows[0] : null;
+  const phs = [...new Set([ph, String(lead?.phone || '').replace(/\D/g, '').slice(-10)].filter(x => x.length >= 7))];
+  const cust = phs.length ? (await q(`SELECT id, name, company, phone, email, address, city FROM customers WHERE right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=ANY($1) ORDER BY id`, [phs])).rows : [];
+  const ids = cust.map(c => c.id);
+  const svc = ids.length ? (await q(`SELECT s.id, s.ticket_no, s.status, s.service_type, s.kind, s.request_details, s.completion_note, s.submitted_on, s.resolved_on, t.name technician
+      FROM services s LEFT JOIN users t ON t.id=s.technician_id WHERE s.customer_id=ANY($1) ORDER BY s.submitted_on DESC LIMIT 60`, [ids])).rows : [];
+  if (svc.length) {
+    await matInit().catch(() => {});
+    const mt = {}; (await q(`SELECT service_id, name, unit, COALESCE(used, issued-returned) qty FROM svc_materials WHERE service_id=ANY($1) AND status<>'rejected' AND COALESCE(used, issued-returned)>0 ORDER BY id`, [svc.map(x => x.id)]).catch(() => ({ rows: [] }))).rows
+      .forEach(m => (mt[m.service_id] = mt[m.service_id] || []).push({ name: m.name, unit: m.unit, qty: +m.qty }));
+    svc.forEach(x => { x.materials = mt[x.id] || []; x.report = ['Resolved', 'Awaiting Payment', 'Billing'].includes(x.status); });
+  }
+  const docs = (ids.length || p.lead_id) ? (await q(`SELECT id, type, no, to_char(doc_date,'YYYY-MM-DD') doc_date, total, paid, credited, status, items FROM bl_docs
+      WHERE type<>'purchase' AND (customer_id=ANY($1) OR ($2::int IS NOT NULL AND lead_id=$2)) ORDER BY doc_date DESC, id DESC LIMIT 100`, [ids, p.lead_id || null]).catch(() => ({ rows: [] }))).rows : [];
+  docs.forEach(d => { d.total = +d.total; d.paid = +d.paid; d.credited = +d.credited; d.lines = (Array.isArray(d.items) ? d.items : []).length; d.first = (Array.isArray(d.items) && d.items[0] && d.items[0].name) || ''; delete d.items; });
+  return { customers: cust, services: svc, docs };
+}
+app.get('/api/projects/:id/history', wrap(async (req, res) => {
+  const p = await projFor(req.user, +req.params.id); if (!p) return res.status(404).json({ error: 'Not found' });
+  res.set('Cache-Control', 'no-store').json(await projHist(p));
+}));
+app.get('/api/projects/:id/svc/:sid/report', wrap(async (req, res) => {
+  const p = await projFor(req.user, +req.params.id); if (!p) return res.status(404).send('Not found');
+  const h = await projHist(p); if (!h.services.some(x => x.id === +req.params.sid)) return res.status(404).send('Not found');
+  const s = (await q(`${SELECT} WHERE s.id=$1`, [+req.params.sid])).rows[0];
+  res.set('Content-Type', 'text/html; charset=utf-8').send(await workBillHTML(s));
+}));
+app.get('/api/projects/:id/doc/:did', wrap(async (req, res) => {
+  const p = await projFor(req.user, +req.params.id); if (!p) return res.status(404).send('Not found');
+  const h = await projHist(p); if (!h.docs.some(x => x.id === +req.params.did)) return res.status(404).send('Not found');
+  const d = (await q(`SELECT d.*, to_char(d.doc_date,'YYYY-MM-DD') doc_date, to_char(d.due_date,'YYYY-MM-DD') due_date FROM bl_docs d WHERE id=$1`, [+req.params.did])).rows[0];
+  ['sub', 'line_disc', 'tax_total', 'cgst', 'sgst', 'igst', 'charges', 'extra_disc', 'round_off', 'total', 'paid', 'credited'].forEach(k => d[k] = Number(d[k] || 0));
+  const b = await blBrand(d.brand_id) || { name: '', id: 0 };
+  res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(blHTML(d, b, { bar: true }));
+}));
+// the full project report (download / print when the project is closed)
+app.get('/api/projects/:id/report', wrap(async (req, res) => {
+  const p = await projFor(req.user, +req.params.id); if (!p) return res.status(404).send('Not found');
+  const h = await projHist(p), e = x => String(x == null ? '' : x).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const tasks = (await q(`SELECT t.title, t.done, t.done_by, t.done_at, to_char(t.due_date,'DD Mon YYYY') due, u.name who FROM project_tasks t LEFT JOIN users u ON u.id=t.assigned_to WHERE t.project_id=$1 ORDER BY t.id`, [p.id])).rows;
+  const team = await projTeam(p.id), b = p.brand_id ? await blBrand(p.brand_id).catch(() => null) : null;
+  const dt = d => d ? new Date(d).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric' }) : '';
+  const rs = n => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  const TN = { quotation: 'Quotation', invoice: 'Invoice', proforma: 'Proforma', challan: 'Delivery challan', credit: 'Credit note', receipt: 'Receipt' };
+  const logo = b && b.has_logo ? `<img src="/bl-logo/${b.id}?v=${b.v || 0}${coQS()}" style="max-height:80px;max-width:220px" alt="">` : '';
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Project report — ${e(p.name)}</title>
+<style>body{font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#1d1d1f;margin:0;background:#f4f5f7}.pg{max-width:900px;margin:0 auto;background:#fff;padding:28px}
+h1{margin:0;font-size:24px}h2{font-size:16px;margin:26px 0 8px;padding-bottom:6px;border-bottom:2px solid #1d1d1f}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #e3e3e6;vertical-align:top}th{background:#f4f5f7;font-size:12px;text-transform:uppercase;letter-spacing:.3px}
+.hd{display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap}.dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:6px 18px}.dl div small{display:block;color:#6e6e73;font-size:11.5px}
+.sv{border:1px solid #e3e3e6;border-radius:10px;padding:10px 12px;margin:8px 0;page-break-inside:avoid}.sv b{font-size:14px}.dim{color:#6e6e73}.r{text-align:right}.bar{position:sticky;top:0;background:#1d1d1f;padding:10px;text-align:center}.bar button{font:600 14px system-ui;padding:9px 18px;border-radius:8px;border:0;cursor:pointer}
+@media print{.bar{display:none}body{background:#fff}.pg{padding:0}}</style></head><body><div class="bar"><button onclick="print()">⬇ Download / print as PDF</button></div><div class="pg">
+<div class="hd"><div>${logo}<div class="dim" style="margin-top:6px">${e(b ? (b.legal_name || b.name) : '')}</div></div><div style="text-align:right"><div class="dim">PROJECT REPORT</div><h1>${e(p.name)}</h1><div>${e(p.status || '')} · printed ${dt(new Date())}</div></div></div>
+<h2>Customer &amp; project</h2><div class="dl">${[['Contact', p.contact], ['Company', p.company], ['Phone', p.phone], ['Email', p.email], ['Address', p.address], ['Value', Number(p.value) > 0 ? rs(p.value) : ''], ['Start', dt(p.start_d)], ['Target', dt(p.due_d)], ['Created', dt(p.created_at)], ['Interested in', p.interest]].filter(x => x[1]).map(([a, v]) => `<div><small>${a}</small>${e(v)}</div>`).join('')}</div>
+${p.notes ? `<p style="white-space:pre-wrap">${e(p.notes)}</p>` : ''}
+<h2>Team</h2><p>${team.map(t => e(t.name) + (t.role ? ` <span class="dim">(${e(t.role)})</span>` : '')).join(', ') || '—'}</p>
+<h2>Tasks · ${tasks.filter(t => t.done).length} of ${tasks.length} done</h2>${tasks.length ? `<table><tr><th>Task</th><th>Given to</th><th>Target</th><th>Status</th></tr>${tasks.map(t => `<tr><td>${e(t.title)}</td><td>${e(t.who || 'Anyone')}</td><td>${e(t.due || '')}</td><td>${t.done ? `✓ Done${t.done_by ? ' by ' + e(t.done_by) : ''}${t.done_at ? ' · ' + dt(t.done_at) : ''}` : 'Open'}</td></tr>`).join('')}</table>` : '<p class="dim">No tasks.</p>'}
+<h2>Quotations &amp; invoices · ${h.docs.length}</h2>${h.docs.length ? `<table><tr><th>Date</th><th>Document</th><th>No.</th><th>Status</th><th class="r">Total</th><th class="r">Received</th></tr>${h.docs.map(d => `<tr><td>${dt(d.doc_date)}</td><td>${e(TN[d.type] || d.type)}</td><td>${e(d.no || '')}</td><td>${e(d.status || '')}</td><td class="r">${rs(d.total)}</td><td class="r">${['invoice', 'receipt'].includes(d.type) ? rs(d.paid) : ''}</td></tr>`).join('')}</table>` : '<p class="dim">None.</p>'}
+<h2>Services &amp; reports · ${h.services.length}</h2>${h.services.map(x => `<div class="sv"><b>#${e(x.ticket_no || x.id)} · ${e(x.service_type || x.kind || '')}</b> <span class="dim">· ${e(x.status)} · ${dt(x.submitted_on)}${x.resolved_on ? ' → ' + dt(x.resolved_on) : ''}${x.technician ? ' · 👷 ' + e(x.technician) : ''}</span>
+${x.request_details ? `<div><b>Problem:</b> ${e(x.request_details)}</div>` : ''}${x.completion_note ? `<div><b>Work done:</b> ${e(x.completion_note)}</div>` : ''}${x.materials.length ? `<div><b>Material:</b> ${x.materials.map(m => `${e(m.name)} × ${+m.qty}${m.unit ? ' ' + e(m.unit) : ''}`).join(', ')}</div>` : ''}</div>`).join('') || '<p class="dim">None.</p>'}
+</div></body></html>`;
+  res.set({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }).send(html);
+}));
 app.patch('/api/projects/:id', wrap(async (req, res) => {
   const p = await projFor(req.user, +req.params.id); if (!p) return res.status(404).json({ error: 'Not found' });
   if (!projEdit(req.user)) return res.status(403).json({ error: 'Only the Super Admin or admin staff can change project details' });
@@ -4072,6 +4312,7 @@ app.patch('/api/wa/threads/:id', waNeed, wrap(async (req, res) => {   // link to
     if (uid) { const u = (await q('SELECT id, name, role, brand_id, permissions, active FROM users WHERE id=$1', [uid])).rows[0]; if (!u || !u.active || !(isSuper(u) || can(u, 'whatsapp')) || !waSees(u, t.num)) return res.status(400).json({ error: 'This person cannot use this WhatsApp number' }); un = u.name; }
     if (uid !== t.assigned_to) {
       await q('UPDATE wa_threads SET assigned_to=$2 WHERE id=$1', [t.id, uid]);
+      if (uid) await q('UPDATE leads SET assigned_to=$2, updated_at=now() WHERE id=(SELECT lead_id FROM wa_threads WHERE id=$1) AND assigned_to IS NULL', [t.id, uid]).catch(() => {});
       await waSys(t.id, uid ? `Assigned to ${un} by ${req.user.name}` : `Unassigned by ${req.user.name}`, req.user);
       if (uid && uid !== req.user.id) await notify([uid], '🟢 WhatsApp chat given to you', `${req.user.name} gave you the chat with ${t.name || '+' + t.wa_phone}`, null, 'wa:' + t.id);
     }
@@ -4083,6 +4324,7 @@ app.patch('/api/wa/threads/:id', waNeed, wrap(async (req, res) => {   // link to
     const cur = (await q('SELECT assigned_to, co_assign FROM wa_threads WHERE id=$1', [t.id])).rows[0] || {}, before = [cur.assigned_to, ...(cur.co_assign || [])].filter(Boolean);
     const main = ids[0] || null, co = ids.slice(1);
     await q('UPDATE wa_threads SET assigned_to=$2, co_assign=$3 WHERE id=$1', [t.id, main, co]);
+    if (main) await q('UPDATE leads SET assigned_to=$2, updated_at=now() WHERE id=(SELECT lead_id FROM wa_threads WHERE id=$1) AND assigned_to IS NULL', [t.id, main]).catch(() => {});
     const added = ids.filter(x => !before.includes(x)), removed = before.filter(x => !ids.includes(x));
     if (added.length || removed.length || main !== cur.assigned_to)
       await waSys(t.id, ids.length ? `Assigned to ${ids.map(x => names[x]).join(', ')} by ${req.user.name}` : `Unassigned by ${req.user.name}`, req.user);
@@ -4103,7 +4345,7 @@ app.patch('/api/wa/threads/:id', waNeed, wrap(async (req, res) => {   // link to
 // make a lead from a chat
 app.post('/api/wa/threads/:id/lead', waNeed, need('leads'), wrap(async (req, res) => {
   const t = await waTh(req, res); if (!t) return;
-  if (t.lead_id) return res.json({ id: t.lead_id });
+  if (t.lead_id) { await q('UPDATE leads SET assigned_to=$2, updated_at=now() WHERE id=$1 AND assigned_to IS NULL', [t.lead_id, req.user.id]); return res.json({ id: t.lead_id }); }
   const brand = req.user.brand_id || t.num.brand_id || (await q(`SELECT id FROM brands ORDER BY (lower(name)='heaven') DESC, id LIMIT 1`)).rows[0].id;
   const b = req.body || {};
   const o = cleanLead({ name: b.name || t.name || ('WhatsApp ' + last10(t.wa_phone)), company: b.company, email: b.email, address: b.address, notes: b.notes, interest: b.interest || undefined,
@@ -4174,6 +4416,7 @@ app.post('/api/wa/threads/:id/send', waNeed, wrap(async (req, res) => {
     await q('UPDATE wa_threads SET last_at=now() WHERE id=$1', [t.id]);
     await waInboxInit();   // first reply: chat becomes the sender's; a closed chat opens again
     await q(`UPDATE wa_threads SET assigned_to=COALESCE(assigned_to,$2), first_reply_at=COALESCE(first_reply_at,now()), status='open', closed_at=NULL WHERE id=$1`, [t.id, req.user.id]);
+    if (t.lead_id) await q('UPDATE leads SET assigned_to=(SELECT assigned_to FROM wa_threads WHERE id=$2) WHERE id=$1 AND assigned_to IS NULL', [t.lead_id, t.id]).catch(() => {});
     if (t.lead_id) { await q(`UPDATE leads SET last_contact=now(), updated_at=now() WHERE id=$1`, [t.lead_id]).catch(() => {}); if (b.template) await q(`INSERT INTO lead_activity(lead_id,by_name,text) VALUES($1,$2,$3)`, [t.lead_id, req.user.name, `📋 WhatsApp template sent: ${row.template}`]).catch(() => {}); }
     res.json({ ok: true, id: ins.id, warn: b.template ? null : await waSvcWarn(n) });
   } catch (e) { res.status(400).json({ error: e.message, need_template: /24 hours/.test(e.message) }); }
@@ -4661,6 +4904,7 @@ async function waInboxInit() {
   if (ACC_READY.has('wai' + coId())) return;
   await q(`ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS assigned_to INT;
     ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS co_assign INT[] DEFAULT '{}';
+    UPDATE leads l SET assigned_to=t.assigned_to FROM wa_threads t WHERE t.lead_id=l.id AND l.assigned_to IS NULL AND t.assigned_to IS NOT NULL;
     ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open';
     ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS labels INT[] DEFAULT '{}';
     ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
@@ -4756,7 +5000,11 @@ async function svcRepCtx(req, res) {   // → { s, n, t, link } or answers the e
   if (!s.phone) { res.status(400).json({ error: 'The customer has no phone number' }); return null; }
   await initWA().catch(() => {});
   const C = await waCfg(), ok = C.numbers.filter(n => n.enabled && waReady(n) && (!n.brand_id || !s.brand_id || n.brand_id === s.brand_id));
-  const n = ok.find(x => x.purpose === 'service' && x.brand_id === s.brand_id) || ok.find(x => x.purpose === 'service') || ok.find(x => x.brand_id === s.brand_id) || ok[0];
+  // which number sends it: picked on the send screen → the branch's choice in Settings (Service report) → the branch's service number
+  const pick = String(req.query.line || (req.body || {}).line || svcRepFor(await svcRepCfg(), s.brand_id).wa || ''), ready = C.numbers.filter(n => n.enabled && waReady(n));
+  const n = (pick && ready.find(x => x.key === pick)) || ok.find(x => x.purpose === 'service' && x.brand_id === s.brand_id) || ok.find(x => x.purpose === 'service') || ok.find(x => x.brand_id === s.brand_id) || ok[0];
+  if (n && !ok.includes(n)) ok.push(n);
+  req._waLines = ok.map(x => ({ key: x.key, label: x.label || (x.purpose === 'service' ? 'Service' : 'Sales') + (x.number ? ' · ' + x.number : ''), purpose: x.purpose }));
   if (!n) { res.status(400).json({ error: 'WhatsApp is not connected for this brand — ask the Super Admin (WhatsApp setup)' }); return null; }
   const t = await waThread(n.key, s.phone, s.customer);
   const base = String(process.env.PUBLIC_URL || `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`).replace(/\/$/, '');
@@ -4774,7 +5022,7 @@ app.get('/api/services/:id/wa-report', wrap(async (req, res) => {
   const x = await svcRepCtx(req, res); if (!x) return;
   let templates = [], terr = null;
   if (x.n.waba_id) { try { templates = (await waBrandTpl(await waTplOf(x.n.waba_id, x.n.token), x.n)).filter(i => i.status === 'APPROVED' && (!i.media_header || i.img)); } catch (e) { terr = e.message; } }
-  res.set('Cache-Control', 'no-store').json({ number: x.n.label, phone: '+' + x.t.wa_phone, open: waOpen(x.t), link: x.link, text: svcRepText(x.s, x.link),
+  res.set('Cache-Control', 'no-store').json({ line: x.n.key, lines: req._waLines || [], number: x.n.label || x.n.number || x.n.key, phone: '+' + x.t.wa_phone, open: waOpen(x.t), link: x.link, text: svcRepText(x.s, x.link),
     waiting: x.sv.rep_wait_thread === x.t.id && !x.sv.rep_sent_at, sent_at: x.sv.rep_sent_at, templates, templates_error: terr, customer: x.s.customer, ticket: x.s.ticket_no, brand: x.s.brand });
 }));
 app.post('/api/services/:id/wa-report', wrap(async (req, res) => {
@@ -5697,8 +5945,8 @@ async function attRange(u, from, to) {   // attendance over any dates, same rule
     for (const d of x.days) {
       if (d.d < from || d.d > to || !d.counts) continue;
       const pres = ['present', 'perm-m', 'perm-e', 'perm-both'].includes(d.code) && !!(d.in || d.status === 'Present');
-      if (pres) S.present++; if (d.code === 'half') S.half++; if (d.code === 'absent') S.absent++; if (d.code === 'leave') S.leave++; if (d.late) S.late++;
-      S.days.push({ day: d.d, status: d.code === 'leave' ? (d.leave || 'Leave') : d.code === 'holiday' ? 'Holiday' + (d.holiday ? ' · ' + d.holiday : '') : d.code === 'off' ? 'Week off' : d.code === 'absent' ? 'Absent' : d.code === 'half' ? 'Half day' : pres ? (d.late ? 'Late' : 'Present') : d.code === 'today' ? 'Today (not in yet)' : d.code, cin: d.in || null, cout: d.out || null });
+      if (pres) S.present++; if (d.code === 'half') S.half++; if (d.code === 'absent') S.absent++; if (d.code === 'leave') S.leave++; if (d.code === 'leave-half') { S.leave += 0.5; if (d.in) S.present += 0.5; } if (d.late) S.late++;
+      S.days.push({ day: d.d, status: d.code === 'leave' || d.code === 'leave-half' ? (d.leave || 'Leave') : d.code === 'holiday' ? 'Holiday' + (d.holiday ? ' · ' + d.holiday : '') : d.code === 'off' ? 'Week off' : d.code === 'absent' ? 'Absent' : d.code === 'half' ? 'Half day' : pres ? (d.late ? 'Late' : 'Present') : d.code === 'today' ? 'Today (not in yet)' : d.code, cin: d.in || null, cout: d.out || null });
     }
   }
   return S;
@@ -5724,8 +5972,8 @@ app.get('/api/staff-report', wrap(async (req, res) => {
   const svcNew = by(await one(`SELECT u.id uid, COUNT(*)::int n FROM service_history h JOIN users u ON u.name=h.done_by WHERE (h.changes ILIKE 'Ticket created%' OR h.changes ILIKE 'Job created%' OR h.changes ILIKE 'Created from%') AND ${bw('h.created_at')} GROUP BY 1`, [from, to]));
   const att = {};
   const col = {};
-  for (const r of await one(`SELECT received_by nm, COALESCE(SUM(amount),0)::float amt, COALESCE(SUM(amount) FILTER (WHERE COALESCE(mode,'Cash') ILIKE 'cash'),0)::float cash FROM payments WHERE paid_on BETWEEN $1 AND $2 AND received_by IS NOT NULL${BR ? ` AND service_id IN (SELECT id FROM services WHERE brand_id=${BR})` : ''} GROUP BY 1`, [from, to])) { const c = col[r.nm] = col[r.nm] || { amt: 0, cash: 0 }; c.amt += r.amt; c.cash += r.cash; }
-  for (const r of await one(`SELECT p.by_name nm, COALESCE(SUM(p.amount),0)::float amt, COALESCE(SUM(p.amount) FILTER (WHERE COALESCE(p.mode,'Cash') ILIKE 'cash'),0)::float cash FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE d.type<>'purchase' AND p.pay_date BETWEEN $1 AND $2 AND p.by_name IS NOT NULL${bq('d.brand_id')} GROUP BY 1`, [from, to])) { const c = col[r.nm] = col[r.nm] || { amt: 0, cash: 0 }; c.amt += r.amt; c.cash += r.cash; }
+  for (const r of await one(`SELECT received_by nm, COALESCE(SUM(amount),0)::float amt, COALESCE(SUM(amount) FILTER (WHERE COALESCE(mode,'Cash') ILIKE 'cash'),0)::float cash FROM payments WHERE paid_on BETWEEN $1 AND $2 AND received_by IS NOT NULL AND COALESCE(approval,'')<>'Rejected'${BR ? ` AND service_id IN (SELECT id FROM services WHERE brand_id=${BR})` : ''} GROUP BY 1`, [from, to])) { const c = col[r.nm] = col[r.nm] || { amt: 0, cash: 0 }; c.amt += r.amt; c.cash += r.cash; }
+  for (const r of await one(`SELECT p.by_name nm, COALESCE(SUM(p.amount),0)::float amt, COALESCE(SUM(p.amount) FILTER (WHERE COALESCE(p.mode,'Cash') ILIKE 'cash'),0)::float cash FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE d.type<>'purchase' AND COALESCE(p.note,'')<>'From the service ticket' AND p.pay_date BETWEEN $1 AND $2 AND p.by_name IS NOT NULL${bq('d.brand_id')} GROUP BY 1`, [from, to])) { const c = col[r.nm] = col[r.nm] || { amt: 0, cash: 0 }; c.amt += r.amt; c.cash += r.cash; }
   const fvv = by(await one(`SELECT user_id uid, COUNT(*)::int visits, COUNT(DISTINCT day)::int days, COALESCE(SUM(fare),0)::float fares FROM fv_visits WHERE day BETWEEN $1 AND $2 GROUP BY 1`, [from, to]));
   const rows = [];
   for (const u of users) { try { att[u.id] = await attRange(u, from, to); } catch (e) {} }
@@ -5737,11 +5985,11 @@ app.get('/api/staff-report', wrap(async (req, res) => {
     const CV = conv[u.id] || {}, OW = (owned[u.id] || {}).n || 0;
     rows.push({ id: u.id, name: u.name, role: u.role, converted: CV.n || 0, converted_value: Math.round(CV.val || 0), conv_rate: OW ? Math.round((CV.n || 0) / OW * 100) : 0, wc_new: (wcn[u.id] || {}).n || 0, wc_handled: (wch[u.id] || {}).n || 0, wc_done: (wch[u.id] || {}).done || 0, leads: L.n || 0, won: L.won || 0, followups: (acts[u.id] || {}).n || 0, quotes: D.quotes || 0, quote_amt: D.quote_amt || 0, invoices: D.invoices || 0, invoice_amt: D.invoice_amt || 0,
       calls: C.n || 0, call_min: Math.round((C.secs || 0) / 60), services_done: S.done || 0, services_open: S.open || 0, services_new: (svcNew[u.id] || {}).n || 0,
-      visits: f.visits || 0, field_days: f.days || 0, collected: Math.round((col[u.name] || {}).amt || 0), cash: Math.round((col[u.name] || {}).cash || 0), km: Math.round(km * 10) / 10, petrol: Math.round(petrol), fares: Math.round(fares), travel: Math.round(petrol + fares), present: A.present || 0, late: A.late || 0, absent: (A.absent || 0) + (A.leave || 0), leave: A.leave || 0, half: A.half || 0 });
+      visits: f.visits || 0, field_days: f.days || 0, collected: Math.round((col[u.name] || {}).amt || 0), cash: Math.round((col[u.name] || {}).cash || 0), km: Math.round(km * 10) / 10, petrol: Math.round(petrol), fares: Math.round(fares), travel: Math.round(petrol + fares), present: A.present || 0, late: A.late || 0, absent: A.absent || 0, leave: A.leave || 0, half: A.half || 0 });
   }
   const T = k => rows.reduce((t, r) => t + (Number(r[k]) || 0), 0), sc = r => r.converted * 3 + r.wc_new + r.wc_handled + r.leads + r.followups + r.quotes + r.invoices + r.calls + r.services_done + r.services_new + r.visits + r.present + (r.collected ? 1 : 0);
   rows.sort((a, b) => sc(b) - sc(a));
-  res.json({ from, to, rows, totals: Object.fromEntries(['converted', 'converted_value', 'wc_new', 'wc_handled', 'wc_done', 'leads', 'won', 'followups', 'quotes', 'quote_amt', 'invoices', 'invoice_amt', 'calls', 'call_min', 'services_done', 'services_open', 'services_new', 'visits', 'km', 'petrol', 'fares', 'travel', 'present', 'late', 'absent', 'collected', 'cash'].map(k => [k, Math.round(T(k) * 10) / 10])) });
+  res.json({ from, to, rows, totals: Object.fromEntries(['converted', 'converted_value', 'wc_new', 'wc_handled', 'wc_done', 'leads', 'won', 'followups', 'quotes', 'quote_amt', 'invoices', 'invoice_amt', 'calls', 'call_min', 'services_done', 'services_open', 'services_new', 'visits', 'km', 'petrol', 'fares', 'travel', 'present', 'late', 'absent', 'leave', 'half', 'collected', 'cash'].map(k => [k, Math.round(T(k) * 10) / 10])) });
 }));
 app.get('/api/staff-report/:id/detail', wrap(async (req, res) => {   // one person: summary + lists (bills, services, money collected, attendance, field days)
   if (!(isBoss(req.user) || can(req.user, 'dashboard') || can(req.user, 'att_team') || +req.params.id === req.user.id)) return res.status(403).json({ error: 'Not allowed' });
@@ -5751,8 +5999,8 @@ app.get('/api/staff-report/:id/detail', wrap(async (req, res) => {   // one pers
   const docs = await one(`SELECT type, no, to_char(doc_date,'YYYY-MM-DD') date, COALESCE(party->>'company',party->>'name','') party, total::float, paid::float, status FROM bl_docs WHERE created_by=$1 AND status NOT IN ('Draft','Cancelled') AND type IN ('quotation','invoice','proforma','challan','credit_note') AND doc_date BETWEEN $2 AND $3 ORDER BY doc_date, id`, [u.id, from, to]);
   const services = await one(`SELECT s.ticket_no, s.status, COALESCE(c.company,c.name,'') customer, COALESCE(s.product,s.service_type,'') what, to_char(COALESCE(s.work_done_on,s.submitted_on) AT TIME ZONE '${TZ}','YYYY-MM-DD') date, COALESCE(s.charges_applied,0)::float amount, (s.technician_id=$1) tech FROM services s LEFT JOIN customers c ON c.id=s.customer_id
     WHERE (s.technician_id=$1 OR s.helper_id=$1) AND (${bw('COALESCE(s.work_done_on,s.submitted_on)')} OR s.status NOT IN ('Resolved','Awaiting Payment','Cancelled')) ORDER BY 5`, [u.id, from, to]);
-  const money = [...await one(`SELECT to_char(p.paid_on,'YYYY-MM-DD') date, p.amount::float, COALESCE(p.mode,'Cash') mode, 'Ticket #' || s.ticket_no || COALESCE(' · ' || c.name,'') what FROM payments p JOIN services s ON s.id=p.service_id LEFT JOIN customers c ON c.id=s.customer_id WHERE p.received_by=$1 AND p.paid_on BETWEEN $2 AND $3`, [u.name, from, to]),
-    ...await one(`SELECT to_char(p.pay_date,'YYYY-MM-DD') date, p.amount::float, COALESCE(p.mode,'Cash') mode, d.no || ' · ' || COALESCE(d.party->>'company',d.party->>'name','') what FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE d.type<>'purchase' AND p.by_name=$1 AND p.pay_date BETWEEN $2 AND $3`, [u.name, from, to])].sort((a, b) => a.date < b.date ? -1 : 1);
+  const money = [...await one(`SELECT to_char(p.paid_on,'YYYY-MM-DD') date, p.amount::float, COALESCE(p.mode,'Cash') mode, 'Ticket #' || s.ticket_no || COALESCE(' · ' || c.name,'') what FROM payments p JOIN services s ON s.id=p.service_id LEFT JOIN customers c ON c.id=s.customer_id WHERE p.received_by=$1 AND COALESCE(p.approval,'')<>'Rejected' AND p.paid_on BETWEEN $2 AND $3`, [u.name, from, to]),
+    ...await one(`SELECT to_char(p.pay_date,'YYYY-MM-DD') date, p.amount::float, COALESCE(p.mode,'Cash') mode, d.no || ' · ' || COALESCE(d.party->>'company',d.party->>'name','') what FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE d.type<>'purchase' AND COALESCE(p.note,'')<>'From the service ticket' AND p.by_name=$1 AND p.pay_date BETWEEN $2 AND $3`, [u.name, from, to])].sort((a, b) => a.date < b.date ? -1 : 1);
   let AR = { present: 0, late: 0, absent: 0, leave: 0, days: [] }; try { AR = await attRange(u, from, to); } catch (e) {}
   const att = AR.days.slice().reverse();
   const calls = (await one(`SELECT COUNT(*)::int n, COALESCE(SUM(duration),0)::int secs FROM calls WHERE user_id=$1 AND ${bw('started_at')}`, [u.id, from, to]))[0] || { n: 0, secs: 0 };
@@ -5763,7 +6011,7 @@ app.get('/api/staff-report/:id/detail', wrap(async (req, res) => {   // one pers
   const summary = { leads: leads.n, won: leads.won, followups: follow.n, quotes: docs.filter(d => d.type === 'quotation').length, quote_amt: S(docs, 'total', d => d.type === 'quotation'), invoices: docs.filter(d => d.type === 'invoice').length, invoice_amt: S(docs, 'total', d => d.type === 'invoice'),
     calls: calls.n, call_min: Math.round(calls.secs / 60), services_done: services.filter(x => ['Resolved', 'Awaiting Payment'].includes(x.status)).length, services_open: services.filter(x => !['Resolved', 'Awaiting Payment', 'Cancelled'].includes(x.status)).length,
     service_amt: S(services, 'amount', x => ['Resolved', 'Awaiting Payment'].includes(x.status)), collected: S(money, 'amount'), cash: S(money, 'amount', m => /cash/i.test(m.mode)), other: S(money, 'amount', m => !/cash/i.test(m.mode)),
-    present: AR.present, late: AR.late, absent: AR.absent + AR.leave, leave: AR.leave,
+    present: AR.present, late: AR.late, absent: AR.absent, leave: AR.leave, half: AR.half || 0,
     visits: S(field, 'visits'), km: Math.round(field.reduce((t, x) => t + x.km, 0) * 10) / 10, petrol: S(field, 'petrol'), fares: S(field, 'fares'), travel: S(field, 'amount') };
   res.json({ user: u, from, to, summary, docs, services, money, att, field });
 }));
@@ -5852,6 +6100,7 @@ async function initBL() {
   ALTER TABLE bl_stock ADD COLUMN IF NOT EXISTS service_id INT;
   UPDATE bl_stock b SET service_id=v.id FROM services v WHERE b.service_id IS NULL AND b.kind IN ('issue','return') AND substring(b.note from 'ticket #([0-9A-Za-z-]+)$')=v.ticket_no::text;
   ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS bill_kind TEXT DEFAULT 'regular';
+  ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS series TEXT;
   ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS bank JSONB;
   ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS show_seal BOOLEAN DEFAULT true;`);
   if (!(await q(`SELECT 1 FROM settings WHERE k='ro_off_v1'`)).rows.length) {   // V52: round off starts switched off for every brand
@@ -5895,7 +6144,7 @@ app.put('/api/bl/brand/:id', superOnly, wrap(async (req, res) => {
   const st = blState(b.state) || (gst ? blState(gst.slice(0, 2)) : null);
   const txt = k => String(b[k] ?? '').trim().slice(0, 2000) || null;
   const pre = {}, nxt = {};
-  for (const t of Object.keys(BL_TYPES)) { if (b.prefixes && b.prefixes[t] !== undefined) pre[t] = String(b.prefixes[t]).slice(0, 20); if (b.next_no && +b.next_no[t] > 0) nxt[t] = Math.floor(+b.next_no[t]); }
+  for (const t of Object.keys(BL_TYPES)) { if (b.prefixes && b.prefixes[t] !== undefined) pre[t] = String(b.prefixes[t]).slice(0, 20); if (b.next_no && +b.next_no[t] > 0) nxt[t] = Math.floor(+b.next_no[t]); if (b.next_no && +b.next_no[t + '_bos'] > 0) nxt[t + '_bos'] = Math.floor(+b.next_no[t + '_bos']); }
   await q(`INSERT INTO bl_brand(brand_id) VALUES($1) ON CONFLICT DO NOTHING`, [id]);
   await q(`UPDATE bl_brand SET legal_name=$2, gstin=$3, state=$4, address=$5, phone=$6, email=$7, website=$8, bank_name=$9, bank_account=$10, bank_ifsc=$11, bank_branch=$12, upi=$13, terms=$14, notes=$15,
     color=$16, template=$17, default_tax=$18, round_off=$19, prefixes=$20, next_no=$21, sign_name=$22, updated_at=now() WHERE brand_id=$1`,
@@ -5945,6 +6194,7 @@ const blExpCats = async () => { let saved = []; try { saved = JSON.parse(((await
   const extra = [...new Set([...(Array.isArray(saved) ? saved : []), ...used])].filter(c => !BL_EXP_CATS.includes(c)).sort((a, b) => a.localeCompare(b));
   const base = BL_EXP_CATS.filter(c => c !== 'Other'); return [...base, ...extra, 'Other']; };
 app.post('/api/bl/exp-categories', need('purchases'), wrap(async (req, res) => {
+  if (!isSuper(req.user) && !can(req.user, 'lead_lists')) return res.status(403).json({ error: 'Only the Super Admin (or staff given “Settings lists”) can add a category' });
   const name = String((req.body || {}).name || '').trim().slice(0, 60); if (!name) return res.status(400).json({ error: 'Enter the category name' });
   const all = await blExpCats(), ex = all.find(c => c.toLowerCase() === name.toLowerCase());
   if (!ex) { let saved = []; try { saved = JSON.parse(((await q(`SELECT v FROM settings WHERE k='bl_exp_cats'`)).rows[0] || {}).v || '[]'); } catch (e) {}
@@ -5952,6 +6202,7 @@ app.post('/api/bl/exp-categories', need('purchases'), wrap(async (req, res) => {
   res.json({ ok: true, name: ex || name, categories: await blExpCats() });
 }));
 app.post('/api/bl/categories', need('billing', 'purchases'), wrap(async (req, res) => {
+  if (!isSuper(req.user) && !can(req.user, 'lead_lists')) return res.status(403).json({ error: 'Only the Super Admin (or staff given “Settings lists”) can add a category' });
   const name = String((req.body || {}).name || '').trim().slice(0, 60); if (!name) return res.status(400).json({ error: 'Enter the category name' });
   const all = await blCats(); const ex = all.find(c => c.toLowerCase() === name.toLowerCase());
   if (!ex) { const s = (await q(`SELECT v FROM settings WHERE k='bl_cats'`)).rows[0]; let saved = []; try { saved = JSON.parse(s ? s.v : '[]'); } catch (e) {}
@@ -6030,6 +6281,7 @@ app.get('/api/bl/products/:id/svc', need('billing', 'purchases'), wrap(async (re
   res.json({ items: r, sum });
 }));
 app.post('/api/bl/products/:id/stock', blNeed, wrap(async (req, res) => {    // manual stock in / out / set
+  if (!isSuper(req.user) && !can(req.user, 'stock_edit')) return res.status(403).json({ error: 'Only the Super Admin (or staff given “Edit stock”) can change stock by hand' });
   const b = req.body || {}, p = (await q('SELECT * FROM bl_products WHERE id=$1', [+req.params.id])).rows[0];
   if (!p) return res.status(404).json({ error: 'Product not found' });
   if (p.kind === 'service') return res.status(400).json({ error: 'Services don’t have stock' });
@@ -6060,6 +6312,7 @@ app.get('/api/bl/inventory', need('billing', 'purchases'), wrap(async (req, res)
   res.json({ items, n, offset: off, limit: lim, totals: { low_n: t.low_n, low_q: Number(t.low_q), pos_n: t.pos_n, pos_q: Number(t.pos_q), val_sale: br2(t.val_sale), val_buy: br2(t.val_buy) } });
 }));
 app.post('/api/bl/stock/bulk', blNeed, wrap(async (req, res) => {   // many items in / out at once
+  if (!isSuper(req.user) && !can(req.user, 'stock_edit')) return res.status(403).json({ error: 'Only the Super Admin (or staff given “Edit stock”) can change stock by hand' });
   const b = req.body || {}, out = b.mode === 'out', rows = (Array.isArray(b.rows) ? b.rows : []).slice(0, 300).filter(r => +r.pid && +r.qty > 0);
   if (!rows.length) return res.status(400).json({ error: 'Add at least one item with a quantity' });
   const note = String(b.note || '').slice(0, 200) || (out ? 'Bulk stock out' : 'Bulk stock in');
@@ -6197,16 +6450,27 @@ const blLoad = async (req, res, id) => {
   ['sub', 'line_disc', 'tax_total', 'cgst', 'sgst', 'igst', 'charges', 'extra_disc', 'round_off', 'total', 'paid', 'credited'].forEach(k => d[k] = Number(d[k] || 0));
   return d;
 };
-const blNextNo = async (brandId, type) => {
-  const b = await blBrand(brandId), pre = b ? b.prefix(type) : BL_TYPES[type].p;
-  const last = (await q(`SELECT COALESCE(MAX(seq),0) n FROM bl_docs WHERE brand_id IS NOT DISTINCT FROM $1 AND type=$2`, [brandId, type])).rows[0].n;
-  const start = +((b && b.next_no || {})[type]) || 1, seq = Math.max(last + 1, start);
-  return { seq, no: pre + String(seq).padStart(3, '0') };   // INV-001, QT-001 … separate series for every branch
+// INV-2026-001, QT-2026-001, PUR-2026-001 … (Regular) and BOS-2026-001 (Bill of Supply invoice; QT-BOS-2026-001 for other types)
+// one series per branch + type + Regular / Bill of Supply + year. This year's Regular series carries on from the old numbers.
+const blNextNo = async (brandId, type, kind, date) => {
+  const b = await blBrand(brandId), sup = kind === 'supply' && BL_KINDABLE.includes(type);
+  const today = await todayIST(), yr = +(/^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : today).slice(0, 4);
+  const base = String(b ? b.prefix(type) : BL_TYPES[type].p).replace(/([A-Za-z0-9])$/, '$1-');
+  const pre = sup ? (type === 'invoice' ? 'BOS-' : base + 'BOS-') : base;
+  const series = `${type}:${sup ? 'supply' : 'regular'}:${yr}`;
+  const last = +(await q(`SELECT COALESCE(MAX(seq),0) n FROM bl_docs WHERE brand_id IS NOT DISTINCT FROM $1 AND series=$2`, [brandId, series])).rows[0].n;
+  let old = 0, start = 1;
+  if (yr === +today.slice(0, 4)) {   // this year: the start no. from Billing → Settings (Regular / Bill of Supply each have their own)
+    start = +((b && b.next_no || {})[sup ? type + '_bos' : type]) || 1;
+    if (!sup) old = +(await q(`SELECT COALESCE(MAX(seq),0) n FROM bl_docs WHERE brand_id IS NOT DISTINCT FROM $1 AND type=$2 AND series IS NULL`, [brandId, type])).rows[0].n;   // carry on from the old numbers
+  }
+  const seq = Math.max(Math.max(last, old) + 1, start);
+  return { seq, series, no: `${pre}${yr}-${String(seq).padStart(3, '0')}` };
 };
 // stock effect of a document: invoice & challan take stock out (an invoice made from a challan doesn't take it twice), credit note & purchase bring it in
 app.get('/api/bl/next-no', need('billing', 'purchases'), wrap(async (req, res) => {   // preview of the next automatic number
   const type = BL_TYPES[req.query.type] ? req.query.type : 'invoice', brandId = req.user.brand_id && !isSuper(req.user) ? req.user.brand_id : (+req.query.brand || null);
-  res.json(await blNextNo(brandId, type));
+  res.json(await blNextNo(brandId, type, req.query.kind === 'supply' ? 'supply' : 'regular', req.query.date));
 }));
 const blStockSign = async d => {
   if (d.status === 'Cancelled' || d.status === 'Draft') return 0;
@@ -6301,7 +6565,7 @@ const blSave = async (req, res, old) => {
   if (dd) vals.doc_date = dd;
   const draftAgainst = draft ? against : null; if (draft) against = null;   // a draft credits nothing until it is saved for real
   const pickNo = async () => {   // number for a new document or a draft being finalised
-    let nn = await blNextNo(brandId, type);
+    let nn = await blNextNo(brandId, type, kind, dd || (old && old.doc_date && new Date(old.doc_date).toISOString().slice(0, 10)));
     // numbers are always automatic (no typing): next number of this branch + document type
     return nn;
   };
@@ -6315,14 +6579,17 @@ const blSave = async (req, res, old) => {
   if (old) {
     if (old.against_id && old.status !== 'Draft') await q('UPDATE bl_docs SET credited=GREATEST(0,credited-$2) WHERE id=$1', [old.against_id, old.total]);
     const finalise = old.status === 'Draft' && !draft;
-    if (finalise) { const nn = await pickNo(); if (nn.error) return res.status(409).json({ error: nn.error }); Object.assign(vals, { no: nn.no, seq: nn.seq, status: openSt }); }
+    if (finalise) { const nn = await pickNo(); if (nn.error) return res.status(409).json({ error: nn.error }); Object.assign(vals, { no: nn.no, seq: nn.seq, series: nn.series, status: openSt }); }
+    else if (!draft && old.status !== 'Draft' && (old.bill_kind || 'regular') !== kind) {   // Regular ⇄ Bill of Supply: moves to the other series
+      const nn = await pickNo(); Object.assign(vals, { no: nn.no, seq: nn.seq, series: nn.series });
+      if (old.service_id) await log(old.service_id, req.user.name, `🧾 ${old.no} renumbered ${nn.no} (${kind === 'supply' ? 'Bill of Supply' : 'Regular'})`).catch(() => {}); }
     else if (draft) vals.status = 'Draft';
     const ks = Object.keys(vals); await q(`UPDATE bl_docs SET ${ks.map((k, i) => `${k}=$${i + 2}`).join(',')}, against_id=$${ks.length + 2}, updated_at=now() WHERE id=$1`, [old.id, ...ks.map(k => vals[k]), draft ? draftAgainst : against]);
     id = old.id;
     if (finalise) await afterMade(vals.no, { ref_id: old.ref_id, lead_id: old.lead_id, service_id: old.service_id });
   } else {
     const nn = draft ? { no: 'Draft', seq: null } : await pickNo(); if (nn.error) return res.status(409).json({ error: nn.error });
-    Object.assign(vals, { type, no: nn.no, seq: nn.seq, against_id: draft ? draftAgainst : against, ref_id: +b.ref_id || null, lead_id: +b.lead_id || null, service_id: +b.service_id || null, status: draft ? 'Draft' : openSt,
+    Object.assign(vals, { type, no: nn.no, seq: nn.seq, series: nn.series || null, against_id: draft ? draftAgainst : against, ref_id: +b.ref_id || null, lead_id: +b.lead_id || null, service_id: +b.service_id || null, status: draft ? 'Draft' : openSt,
       created_by: req.user.id, created_by_name: req.user.name, share_token: coPrefix() + crypto.randomBytes(12).toString('base64url') });
     const ks = Object.keys(vals); id = (await q(`INSERT INTO bl_docs(${ks.join(',')}) VALUES(${ks.map((_, i) => '$' + (i + 1)).join(',')}) RETURNING id`, ks.map(k => vals[k]))).rows[0].id;
     if (!draft) await afterMade(nn.no, vals);
@@ -7068,6 +7335,10 @@ app.post('/api/calls/:id/ignore', need('calls'), wrap(async (req, res) => {
   if (b.undo) { if (c.status === 'ignored' && !isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can bring back an approved ignore' });
     await q(`UPDATE calls SET status='pending', decided_by=$2, decided_at=now() WHERE id=$1`, [c.id, req.user.name]); return res.json({ ok: true }); }
   if (c.status !== 'pending') return res.status(400).json({ error: 'This call is already ' + (c.status === 'ignore_req' ? 'waiting for approval' : c.status) });
+  if (String(c.contact || '').trim()) {   // a number saved on the phone — staff know who it is, no reason needed
+    await q(`UPDATE calls SET status='ignored', ignore_reason=$2, ignore_by=$3, decided_by=$3, decided_at=now() WHERE id=$1`, [c.id, String(b.reason || '').trim().slice(0, 300) || 'Saved contact', req.user.name]);
+    return res.json({ ok: true, status: 'ignored' });
+  }
   const reason = String(b.reason || '').trim().slice(0, 300); if (reason.length < 3) return res.status(400).json({ error: 'Write why this number should be ignored' });
   if (isSuper(req.user)) { await q(`UPDATE calls SET status='ignored', ignore_reason=$2, ignore_by=$3, decided_by=$3, decided_at=now() WHERE id=$1`, [c.id, reason, req.user.name]); return res.json({ ok: true, status: 'ignored' }); }
   await q(`UPDATE calls SET status='ignore_req', ignore_reason=$2, ignore_by=$3, decided_at=now() WHERE id=$1`, [c.id, reason, req.user.name]);

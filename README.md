@@ -567,6 +567,46 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 81 — Half-day leave, material Issues, new service report, customer history
+
+- **Half-day leave** — choose Full day / First half / Second half. Counts as 0.5 leave in attendance, salary and the staff report.
+- **Service report print** — bigger logo, branch seal + signature, just "BILL OF SUPPLY" / "REGULAR BILL", customer phone, ticket created / assigned / started / finished times, material with quantity only (no amounts), no "material not used" section.
+- **Customer feedback at signing** — company rating 1–5 ★, engineer rating 1–5 ★ and Good / Bad; all printed on the report. The Super Admin can approve a rating for a Google review (adds a "Review us on Google" button and opens a WhatsApp message).
+- **Settings → 🧾 Service report** — complaint number + message in the report footer, Google review link, and the WhatsApp number that sends reports (per branch: service or sales number).
+- **Missing material → Issues** — if less material comes back than expected, it is highlighted in red and an Issue opens. The ticket can't be resolved (payment can still be saved). The engineer gives the reason: found (enter received qty + date → closes) or lost (Super Admin is notified → approve, or cut salary from the engineer / helper / staff involved this month).
+- **Stock by hand** — stock in / out / set only for the Super Admin or staff given "Edit stock by hand".
+- **Customer history** — Projects have a 🗂 History tab: all quotations, invoices, services and reports of the customer; tap to open; ⬇ full project report (also offered when the project is marked Completed). Engineers see earlier services of the customer with material used and the full report.
+- **Invoice items** show Out of stock / Low stock / In stock while billing.
+- **Dropdown lists** (lead sources, interests, call-ignore reasons, categories) are managed only in Settings by the Super Admin or staff given "Settings lists".
+- **Calls** — saved contacts can be ignored without a reason; reasons list is in Settings. The Calls screen refreshes by itself.
+- **Mobile** — the page no longer redraws while you scroll or touch.
+- Removed "Finish without bill" (Pay later stays) and the Billing option for service engineers.
+- Staff report: leave and absent counted separately; rejected payments and duplicate ticket payments no longer counted.
+
+## Version 80 — Service report says "Regular Bill" or "Bill of Supply"
+
+- The line under SERVICE REPORT now reads "REGULAR BILL · with GST" or "BILL OF SUPPLY · without GST" (it said "Tax Invoice" before).
+
+## Version 79 — Branch seal on the service report, Bill of Supply start number
+
+- The service report (in the app and the customer's link) now shows the branch's round seal and authorised signature, with "For <branch name> · Authorised signatory". It uses the seal and signature uploaded for that branch in Billing → Settings. No seal uploaded → nothing extra is shown.
+- Billing → Settings → Numbering has a new "Bill of Supply — starting from" box for each type, so the BOS series can continue from your last Bill of Supply this year.
+
+## Version 78 — Year-wise bill numbers, separate Bill of Supply series
+
+- Numbers now carry the year: **INV-2026-001**, **QT-2026-001**, **PUR-2026-001**, PI-, DC-, CN- the same way.
+- A **Bill of Supply** has its own series: **BOS-2026-001** for invoices (QT-BOS-2026-001 for quotations etc.). Regular and Bill of Supply never share numbers.
+- This year's Regular series carries on from the old numbers (after INV-050 comes INV-2026-051). The "Next no." start in Billing → Settings still applies.
+- Every new year starts again at 001, based on the document date. Each branch keeps its own series.
+- Switching a saved document between Regular and Bill of Supply gives it a number from the other series (the editor tells you before you save).
+
+## Version 77 — WhatsApp leads open for the person handling the chat
+
+- Fixed: an Admin / staff member handling a WhatsApp chat got **"Not found"** when opening its lead (the lead made automatically from the chat had no agent, so only the Super Admin could see it).
+- Anyone the chat is assigned to (main or extra person) can now open and work on its lead. If the chat is unassigned and its lead has no agent, people who can see the chat can open it too.
+- Assigning a chat (or replying first) also gives its lead to that person when the lead has no agent yet — so it shows in their **Leads** list. Existing WhatsApp leads with no agent are given to their chat's person automatically.
+- Privacy unchanged: when the chat is taken away from someone, they no longer see a lead that is not theirs.
+
 ## Version 76 — WhatsApp: see why a message did not send, make a lead from the chat
 
 - **Message not sent? It now stays in the chat** with a red **⚠ Not sent** box showing Meta's reason in plain words (e.g. payment method missing, number not registered, account restricted, spam limit, template paused) and the Meta code, plus **↻ Try again** and **✕ Remove**. Messages that fail later (Meta reports "failed") show the same plain reason under the message.
