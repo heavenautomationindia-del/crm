@@ -4,7 +4,7 @@ Node + Express + Postgres, installable as a phone app (PWA).
 ## Deploy
 1. Push this folder to a GitHub repo.
 2. Render → New → Blueprint → pick the repo (render.yaml creates the web service + Postgres).
-3. Sign in as **admin** / **Admin123**, then change the password in Profile → Change password.
+3. Render asks for **ADMIN_PASSWORD** when you create the Blueprint — type a strong password. Sign in as **admin** with that password. (If ADMIN_PASSWORD is left empty, the first password is Admin123 and the app keeps asking you to change it.)
 
 ## Roles
 - **Super Admin** – everything, and the only person who can delete anything (tickets, customers, leads, types, brands, members, to-dos, leave requests, old data). Adds brands (Heaven, G Media, …).
@@ -566,6 +566,17 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **＋ New company** (creates the company and its Super Admin login);
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
+
+## Version 72 — Template Manager, 8 ready-made templates, safer password
+
+- **New page: WhatsApp Templates** (left menu, next to Bulk WhatsApp; also 📋 Templates on the WhatsApp page). Pick the number, then two sections:
+  - **📣 Marketing** — 4 ready-made drafts: greeting, enquiry follow-up (buttons "Send quotation" / "Call me"), special offer ("Yes, interested"), festival wishes.
+  - **🔧 Utility** — 4 ready-made drafts: service update, service report ("Reply YES to get your service report"), payment reminder, engineer visit.
+  - **Your own** templates below — make as many as you like with ＋ New marketing / utility template.
+  - Each card shows its status: 📝 Draft · ⏳ Pending · ✅ Approved · ❌ Rejected (with Meta's reason, "Fix & send again") · ⏸ Paused · ⛔ Disabled. ✎ Edit & send for approval opens the editor with the text and buttons filled in.
+- **The extra 📣 Bulk button on the WhatsApp page is removed** — use Bulk WhatsApp in the left menu (it still only offers ✅ approved templates).
+- **Free replies split:** "💬 free replies 40 / 1,000 (32 chat replies + 8 bulk text)". Bulk text sent inside the 24-hour window is a Meta service message too, so it uses the same 1,000 — now shown separately.
+- **Security:** render.yaml no longer contains Admin123 — Render asks for `ADMIN_PASSWORD` when the Blueprint is created. If the Super Admin still uses Admin123, a 🔐 "Change the default password" box appears after login until it is changed. Existing deployments keep their settings and data.
 
 ## Version 71 — Meta's new pricing: 1,000 free replies per number
 

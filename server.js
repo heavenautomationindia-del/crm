@@ -196,7 +196,8 @@ const auth = wrap(async (req, res, next) => {
   next();
 });
 const me = u => { const pl = planOf(CO_CACHE.get(coId())); return { id: u.id, name: u.name, role: u.role, username: u.username, email: u.email || null, phone: u.phone || null, brand_id: u.brand_id || null, brand: u.brand_name || null, photo_v: u.photo_v || 0,
-  permissions: modPerms(pl, isSuper(u) ? ALL_KEYS : u.permissions), company_id: coId(), company_name: (CO_CACHE.get(coId()) || {}).name || '', owner: SAAS && coId() === 1 && isSuper(u), saas: SAAS, plan: pl }; };
+  permissions: modPerms(pl, isSuper(u) ? ALL_KEYS : u.permissions), company_id: coId(), company_name: (CO_CACHE.get(coId()) || {}).name || '', owner: SAAS && coId() === 1 && isSuper(u), saas: SAAS, plan: pl,
+  default_pw: !!(u.role === SUPER && u.password_hash && verify('Admin123', u.password_hash)) }; };
 const pub = u => { const { password_hash, photo, photo_mime, cal_token, pw_enc, ...r } = u; return r; };
 
 const tries = {};
@@ -3683,12 +3684,12 @@ const waLim = (k, d) => { const v = process.env[k]; return v === undefined || v 
 const WA_FREE = { template: waLim('WA_FREE_TEMPLATES', 1000), bulk: waLim('WA_FREE_BULK', 1000), service: waLim('WA_FREE_SERVICE', 1000) };
 // Meta (from 1 Oct 2026): every phone number gets 1,000 free SERVICE messages a month (replies, files, auto-replies — not templates); after that each one is paid.
 // The CRM never stops them — it warns at 90% and 100%.
-async function waSvcUsed(m, line) {   // → { line: count } this month (India time); sent through the CRM, not typed in the phone app
+async function waSvcUsed(m, line, split) {   // → { line: count } this month (India time); sent through the CRM, not typed in the phone app. split → { line: { n, bulk } }
   m = m || (await todayIST()).slice(0, 7);
-  const r = (await q(`SELECT t.line, COUNT(*)::int n FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id
+  const r = (await q(`SELECT t.line, COUNT(*)::int n, COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM wa_campaign_rcpt c WHERE c.msg_id=m.id))::int bulk FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id
     WHERE m.dir='out' AND m.wa_id IS NOT NULL AND COALESCE(m.type,'')<>'template' AND COALESCE(m.status,'')<>'failed' AND COALESCE(m.sent_by_name,'') NOT LIKE 'Phone app%'
     AND to_char(m.created_at AT TIME ZONE '${TZ}','YYYY-MM')=$1 ${line ? 'AND t.line=$2' : ''} GROUP BY 1`, line ? [m, line] : [m])).rows, o = {};
-  r.forEach(x => { o[x.line] = x.n; }); return o;
+  r.forEach(x => { o[x.line] = split ? { n: x.n, bulk: x.bulk } : x.n; }); return o;
 }
 async function waSvcWarn(n) {   // after a service message: → warning text (or null); admins get one 🔔 at 90% and one at 100% each month
   try {
@@ -4479,8 +4480,8 @@ app.get('/api/wa/usage', waNeed, wrap(async (req, res) => {   // this month: mes
     COUNT(*) FILTER (WHERE m.dir='out' AND m.type='template' AND NOT EXISTS (SELECT 1 FROM wa_campaign_rcpt r WHERE r.msg_id=m.id))::int templates,
     COUNT(*) FILTER (WHERE m.dir='out' AND EXISTS (SELECT 1 FROM wa_campaign_rcpt r WHERE r.msg_id=m.id))::int bulk FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id
     WHERE m.dir IN ('in','out') AND COALESCE(m.status,'')<>'failed' AND to_char(m.created_at AT TIME ZONE '${TZ}','YYYY-MM')=$1 GROUP BY 1`, [m])).rows;
-  const sv = await waSvcUsed(m);
-  const lines = mine.map(n => { const r = rows.find(x => x.line === n.key) || {}; return { line: n.key, label: n.label, purpose: n.purpose, received: r.received || 0, replies: r.replies || 0, templates: r.templates || 0, bulk: r.bulk || 0, service: sv[n.key] || 0 }; });
+  const sv = await waSvcUsed(m, null, true);
+  const lines = mine.map(n => { const r = rows.find(x => x.line === n.key) || {}, v = sv[n.key] || { n: 0, bulk: 0 }; return { line: n.key, label: n.label, purpose: n.purpose, received: r.received || 0, replies: r.replies || 0, templates: r.templates || 0, bulk: r.bulk || 0, service: v.n, service_bulk: v.bulk, service_replies: v.n - v.bulk }; });
   res.json({ month: m, lines, free: await waQuota(), service_free: WA_FREE.service });
 }));
 // real usage from Meta (WhatsApp Business Account → pricing_analytics): delivered messages by category, charged vs free, Meta's cost
