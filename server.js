@@ -3680,7 +3680,30 @@ app.delete('/api/notes/:id', wrap(async (req, res) => {
 // free monthly allowance shown to staff (no rupee amounts): template messages from chats and bulk messages, each 1,000 a month.
 // Change with WA_FREE_TEMPLATES / WA_FREE_BULK in Render → Environment (0 = no limit).
 const waLim = (k, d) => { const v = process.env[k]; return v === undefined || v === '' || isNaN(+v) ? d : Math.max(0, Math.floor(+v)); };
-const WA_FREE = { template: waLim('WA_FREE_TEMPLATES', 1000), bulk: waLim('WA_FREE_BULK', 1000) };
+const WA_FREE = { template: waLim('WA_FREE_TEMPLATES', 1000), bulk: waLim('WA_FREE_BULK', 1000), service: waLim('WA_FREE_SERVICE', 1000) };
+// Meta (from 1 Oct 2026): every phone number gets 1,000 free SERVICE messages a month (replies, files, auto-replies — not templates); after that each one is paid.
+// The CRM never stops them — it warns at 90% and 100%.
+async function waSvcUsed(m, line) {   // → { line: count } this month (India time); sent through the CRM, not typed in the phone app
+  m = m || (await todayIST()).slice(0, 7);
+  const r = (await q(`SELECT t.line, COUNT(*)::int n FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id
+    WHERE m.dir='out' AND m.wa_id IS NOT NULL AND COALESCE(m.type,'')<>'template' AND COALESCE(m.status,'')<>'failed' AND COALESCE(m.sent_by_name,'') NOT LIKE 'Phone app%'
+    AND to_char(m.created_at AT TIME ZONE '${TZ}','YYYY-MM')=$1 ${line ? 'AND t.line=$2' : ''} GROUP BY 1`, line ? [m, line] : [m])).rows, o = {};
+  r.forEach(x => { o[x.line] = x.n; }); return o;
+}
+async function waSvcWarn(n) {   // after a service message: → warning text (or null); admins get one 🔔 at 90% and one at 100% each month
+  try {
+    const free = WA_FREE.service; if (!free || !n) return null;
+    const m = (await todayIST()).slice(0, 7), used = (await waSvcUsed(m, n.key))[n.key] || 0;
+    if (used < Math.floor(free * 0.9)) return null;
+    const over = used >= free, lvl = over ? 'over' : 'near', key = `wa_svcw_${m}_${n.key}_${lvl}`;
+    const txt = over ? `${n.label}: ${used.toLocaleString('en-IN')} replies this month — Meta’s ${free.toLocaleString('en-IN')} free service messages are used up. Messages still send, but Meta now charges for each reply.`
+      : `${n.label}: ${used.toLocaleString('en-IN')} of Meta’s ${free.toLocaleString('en-IN')} free replies used this month — after that each reply is paid.`;
+    const fresh = (await q(`INSERT INTO settings(k,v) VALUES($1,'1') ON CONFLICT (k) DO NOTHING RETURNING k`, [key])).rows.length;
+    if (fresh) await notify((await q(`SELECT id FROM users WHERE active AND (role=$1 OR (role='Admin' AND (brand_id IS NULL OR brand_id=$2)))`, [SUPER, n.brand_id || 0])).rows.map(r => r.id),
+      over ? '💬 Free WhatsApp replies used up' : '💬 Free WhatsApp replies almost used', txt, null, 'wasvc:' + n.key);
+    return txt;
+  } catch (e) { return null; }
+}
 async function waQuota() {   // this month (India time): template messages sent from chats, bulk messages sent + still waiting in campaigns
   const m = (await todayIST()).slice(0, 7), M = `to_char(%s AT TIME ZONE '${TZ}','YYYY-MM')=$1`;
   const tpl = (await q(`SELECT COUNT(*)::int n FROM wa_messages m WHERE m.dir='out' AND m.type='template' AND COALESCE(m.status,'')<>'failed' AND ${M.replace('%s', 'm.created_at')}
@@ -4102,7 +4125,7 @@ app.post('/api/wa/threads/:id/send', waNeed, wrap(async (req, res) => {
     await waInboxInit();   // first reply: chat becomes the sender's; a closed chat opens again
     await q(`UPDATE wa_threads SET assigned_to=COALESCE(assigned_to,$2), first_reply_at=COALESCE(first_reply_at,now()), status='open', closed_at=NULL WHERE id=$1`, [t.id, req.user.id]);
     if (t.lead_id) { await q(`UPDATE leads SET last_contact=now(), updated_at=now() WHERE id=$1`, [t.lead_id]).catch(() => {}); if (b.template) await q(`INSERT INTO lead_activity(lead_id,by_name,text) VALUES($1,$2,$3)`, [t.lead_id, req.user.name, `📋 WhatsApp template sent: ${row.template}`]).catch(() => {}); }
-    res.json({ ok: true, id: ins.id });
+    res.json({ ok: true, id: ins.id, warn: b.template ? null : await waSvcWarn(n) });
   } catch (e) { res.status(400).json({ error: e.message, need_template: /24 hours/.test(e.message) }); }
 }));
 app.get('/api/wa/media/:id', waNeed, wrap(async (req, res) => {
@@ -4456,8 +4479,9 @@ app.get('/api/wa/usage', waNeed, wrap(async (req, res) => {   // this month: mes
     COUNT(*) FILTER (WHERE m.dir='out' AND m.type='template' AND NOT EXISTS (SELECT 1 FROM wa_campaign_rcpt r WHERE r.msg_id=m.id))::int templates,
     COUNT(*) FILTER (WHERE m.dir='out' AND EXISTS (SELECT 1 FROM wa_campaign_rcpt r WHERE r.msg_id=m.id))::int bulk FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id
     WHERE m.dir IN ('in','out') AND COALESCE(m.status,'')<>'failed' AND to_char(m.created_at AT TIME ZONE '${TZ}','YYYY-MM')=$1 GROUP BY 1`, [m])).rows;
-  const lines = mine.map(n => { const r = rows.find(x => x.line === n.key) || {}; return { line: n.key, label: n.label, purpose: n.purpose, received: r.received || 0, replies: r.replies || 0, templates: r.templates || 0, bulk: r.bulk || 0 }; });
-  res.json({ month: m, lines, free: await waQuota() });
+  const sv = await waSvcUsed(m);
+  const lines = mine.map(n => { const r = rows.find(x => x.line === n.key) || {}; return { line: n.key, label: n.label, purpose: n.purpose, received: r.received || 0, replies: r.replies || 0, templates: r.templates || 0, bulk: r.bulk || 0, service: sv[n.key] || 0 }; });
+  res.json({ month: m, lines, free: await waQuota(), service_free: WA_FREE.service });
 }));
 // real usage from Meta (WhatsApp Business Account → pricing_analytics): delivered messages by category, charged vs free, Meta's cost
 const META_USE = {};   // cache 15 minutes per account + month
@@ -4666,6 +4690,7 @@ async function waAuto(n, t, inWaId) {
     const wid = r.messages && r.messages[0] && r.messages[0].id;
     await q(`INSERT INTO wa_messages(thread_id,dir,wa_id,type,body,status,category,sent_by_name) VALUES($1,'out',$2,'text',$3,'sent','service','Auto-reply')`, [t.id, wid || null, text]);
     await q(`UPDATE wa_threads SET ${col}=now(), last_at=now() WHERE id=$1`, [t.id]);
+    waSvcWarn(n).catch(() => {});
   };
   if (!open && cfg.away && (!t.away_at || now - new Date(t.away_at) > 6 * 36e5)) return send(cfg.away, 'away_at');
   if (cfg.welcome && quiet && (!t.welcome_at || now - new Date(t.welcome_at) > 24 * 36e5)) return send(cfg.welcome, 'welcome_at');
@@ -4691,6 +4716,7 @@ async function svcRepSendText(n, t, text, by) {
   const wid = r.messages && r.messages[0] && r.messages[0].id;
   await q(`INSERT INTO wa_messages(thread_id,dir,wa_id,type,body,status,category,sent_by,sent_by_name) VALUES($1,'out',$2,'text',$3,'sent','service',$4,$5)`, [t.id, wid || null, text, by ? by.id : null, by ? by.name : 'Service report']);
   await q('UPDATE wa_threads SET last_at=now() WHERE id=$1', [t.id]);
+  waSvcWarn(n).catch(() => {});
 }
 app.get('/api/services/:id/wa-report', wrap(async (req, res) => {
   const x = await svcRepCtx(req, res); if (!x) return;

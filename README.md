@@ -567,6 +567,15 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 71 — Meta's new pricing: 1,000 free replies per number
+
+Meta (from 1 Oct 2026): each WhatsApp number gets **1,000 free service messages a month** (replies, photos, files, auto-replies, report links). After that each reply is paid. **Template and bulk messages are always paid.**
+
+- **💬 Free replies** counter for each number: WhatsApp → "📊 This month: 💬 free replies 28 / 1,000 · 📋 3 paid templates · 📣 bulk".
+- **Only a warning, never a stop:** at 90% and at 100% the sender sees a ⚠ message and Admin / Super Admin get one 🔔 notification each (once a month per number). Replies keep sending.
+- The old "1,000 free" for templates and bulk is now called **🛑 CRM safety limit for paid messages** (change with `WA_FREE_TEMPLATES` / `WA_FREE_BULK`, 0 = no limit). The free replies number can be changed with `WA_FREE_SERVICE` if Meta changes it.
+- Messages typed in the WhatsApp phone app are not counted by the CRM — **🟦 Meta usage (real)** shows Meta's own numbers.
+
 ## Version 70 — Real Meta usage, photo + button templates
 
 - **🟦 Meta usage (real)** — WhatsApp → the "📊 This month" button (Admin / Super Admin). Read straight from Meta (WhatsApp Business Account → pricing analytics) for this month: charged and free messages by category (marketing, utility, authentication, service) for each number, and Meta's approximate cost. ↻ Refresh asks Meta again (otherwise cached 15 minutes). Meta can take a few hours to update; the invoice is in Meta Business Settings → Billing & payments. The access token needs the `whatsapp_business_management` permission.
