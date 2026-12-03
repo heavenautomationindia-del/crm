@@ -3749,6 +3749,34 @@ const waDigits = p => { let d = String(p || '').replace(/\D/g, ''); if (d.length
 const last10 = p => String(p || '').replace(/\D/g, '').slice(-10);
 const waSlug = name => { const w = String(name || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').trim().split(/\s+/).filter(Boolean); return !w.length ? '' : w[0].length <= 2 && w[1] ? w[0] + w[1] : w[0]; };
 // call Meta's Graph API (each number may have its own token)
+const WA_ERR = {   // common Meta Cloud API errors → what to do
+  131042: 'Meta could not charge for this message — add or fix the payment method in Meta Business Settings → WhatsApp accounts → Payment',
+  131031: 'Your WhatsApp business account is locked or restricted by Meta — check Meta Business Suite → Account quality',
+  133010: 'This phone number is not registered on the WhatsApp Cloud API yet — finish registration in Meta (WhatsApp Manager → Phone numbers)',
+  131056: 'Too many messages to this customer in a short time — wait a minute and send again',
+  131048: 'Meta limited sending because many messages were reported as spam — check Account quality in Meta',
+  131049: 'Meta chose not to deliver this marketing message (too many marketing messages to this person) — try later',
+  131051: 'This kind of message is not supported by WhatsApp',
+  131052: 'The customer’s photo / file could not be downloaded',
+  131053: 'The photo / file could not be uploaded to WhatsApp — try a smaller JPG, PNG or PDF',
+  131005: 'The access token has no permission to send — the token needs whatsapp_business_messaging permission',
+  131008: 'Something required is missing in the message',
+  131009: 'A value in the message is not accepted by WhatsApp',
+  131016: 'WhatsApp is busy right now — try again in a minute',
+  131000: 'WhatsApp could not send this right now — try again',
+  132000: 'The number of blanks does not match the approved template',
+  132001: 'This template does not exist or is not approved for this language',
+  132007: 'Meta paused or rejected this template',
+  132015: 'This template is paused by Meta (low quality) — use another template',
+  132016: 'This template is disabled by Meta — use another template',
+  368: 'Meta has temporarily blocked this account for a policy issue — check Meta Business Suite → Account quality',
+  4: 'Too many requests to Meta — wait a minute and try again', 80007: 'Too many requests to Meta — wait a minute and try again',
+  10: 'The access token has no permission for this number — check the token in WhatsApp setup',
+  100: 'Meta did not accept the request — check the Phone number ID and token in WhatsApp setup',
+  135000: 'WhatsApp could not send this — try again',
+};
+const waErrNice = x => { if (!x) return null; const c = x.code, base = WA_ERR[c] || x.title || x.message || 'Not delivered', d = x.error_data && x.error_data.details;
+  return (c === 131047 || c === 131026 ? (c === 131026 ? 'Not delivered — the customer may not have WhatsApp, or has an old app / blocked you' : 'More than 24 hours since the customer’s last message — send a template instead') : base) + (d && !WA_ERR[c] ? ' — ' + d : '') + (c ? ` (Meta code ${c})` : ''); };
 async function graph(path, opt = {}) {
   const c = await waCfg(), token = opt.token || c.token;
   if (!token) throw new Error('WhatsApp is not connected yet — add the access token in WhatsApp setup');
@@ -3759,6 +3787,7 @@ async function graph(path, opt = {}) {
     const nice = e.code === 131047 || e.code === 131026 ? 'More than 24 hours since the customer’s last message — send a template instead'
       : e.code === 190 ? 'The access token has expired or is wrong — update it in WhatsApp setup'
       : e.code === 131030 ? 'This number is not in the allowed list (test mode) — add it in Meta or go live'
+      : WA_ERR[e.code] ? WA_ERR[e.code] + ` (Meta code ${e.code})`
       : (e.message || 'WhatsApp error') + (d ? ' — ' + d : '');
     const err = new Error(nice); err.meta = e; throw err;
   }
@@ -3852,7 +3881,7 @@ async function waIncoming(v) {
   const C = await waCfg(), n = C.by[line];
   const names = {}; (v.contacts || []).forEach(x => { names[x.wa_id] = x.profile && x.profile.name; });
   for (const st of v.statuses || []) {   // sent / delivered / read / failed
-    const err = st.errors && st.errors[0] ? (st.errors[0].title || '') + (st.errors[0].error_data && st.errors[0].error_data.details ? ' — ' + st.errors[0].error_data.details : '') : null;
+    const err = st.errors && st.errors[0] ? waErrNice(st.errors[0]) : null;
     await q(`UPDATE wa_messages SET status=CASE WHEN status='read' AND $2<>'failed' THEN status ELSE $2 END, error=COALESCE($3,error), category=COALESCE(category,$4) WHERE wa_id=$1`, [st.id, st.status, err, st.pricing && st.pricing.category || null]);
   }
   for (const m of v.messages || []) {
@@ -4076,8 +4105,15 @@ app.post('/api/wa/threads/:id/lead', waNeed, need('leads'), wrap(async (req, res
   const t = await waTh(req, res); if (!t) return;
   if (t.lead_id) return res.json({ id: t.lead_id });
   const brand = req.user.brand_id || t.num.brand_id || (await q(`SELECT id FROM brands ORDER BY (lower(name)='heaven') DESC, id LIMIT 1`)).rows[0].id;
-  const l = (await q(`INSERT INTO leads(name,phone,source,stage,priority,brand_id,created_by,assigned_to) VALUES($1,$2,'WhatsApp','New Enquiry','Warm',$3,$4,$4) RETURNING id`, [t.name || ('WhatsApp ' + last10(t.wa_phone)), '+' + t.wa_phone, brand, req.user.id])).rows[0];
-  await q('UPDATE wa_threads SET lead_id=$2 WHERE id=$1', [t.id, l.id]); res.json({ id: l.id });
+  const b = req.body || {};
+  const o = cleanLead({ name: b.name || t.name || ('WhatsApp ' + last10(t.wa_phone)), company: b.company, email: b.email, address: b.address, notes: b.notes, interest: b.interest || undefined,
+    priority: b.priority || 'Warm', stage: b.stage || 'New Enquiry', value: b.value, follow_up: b.follow_up || undefined, assigned_to: b.assigned_to !== undefined ? b.assigned_to : req.user.id });
+  o.phone = '+' + t.wa_phone; o.source = 'WhatsApp'; if (!o.assigned_to) o.assigned_to = null;
+  const l = { id: await insLead(o, req.user.id, +b.brand_id || brand) };
+  await q('UPDATE wa_threads SET lead_id=$2 WHERE id=$1', [t.id, l.id]);
+  await q(`INSERT INTO lead_activity(lead_id,by_name,text) VALUES($1,$2,$3)`, [l.id, req.user.name, '🟢 Lead made from WhatsApp chat']).catch(() => {});
+  if (o.assigned_to && o.assigned_to !== req.user.id) notify([o.assigned_to], 'New lead assigned', `${o.name} (from WhatsApp) was assigned to you`, null).catch(() => {});
+  res.json({ id: l.id });
 }));
 // send: text, file (photo / document / voice) or an approved template
 async function waUpload(n, buf, mime, fname) {

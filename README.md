@@ -567,6 +567,11 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 76 — WhatsApp: see why a message did not send, make a lead from the chat
+
+- **Message not sent? It now stays in the chat** with a red **⚠ Not sent** box showing Meta's reason in plain words (e.g. payment method missing, number not registered, account restricted, spam limit, template paused) and the Meta code, plus **↻ Try again** and **✕ Remove**. Messages that fail later (Meta reports "failed") show the same plain reason under the message.
+- **🎯 Make lead** button on the chat bar (next to ＋ Label): name, company, interested in, value, priority, next follow-up, stage, agent and notes (the customer's last message is filled in). Source = WhatsApp; the chat stays linked. When the chat already has a lead the button shows **🎯 Lead · stage ›** and opens it.
+
 ## Version 75 — WhatsApp: give a chat to several people, easy "who can see" switch
 
 - **👥 Assign a chat to one or more people.** In a chat, tap the new **Assigned to** button (avatars + name, e.g. "Ravi +2"). Tap people to tick them; the first is the **★ Main** person ("Make main" changes it). Everyone ticked sees the chat, finds it in **Mine**, and gets a 🔔 when it is given to them and when the customer writes. The chat list shows "👤 Ravi +2". Clear = unassigned.
