@@ -298,7 +298,7 @@ app.post('/api/seen', wrap(async (req, res) => {
   res.json({ ok: true, prev: res.locals.prev });
 }));
 app.get('/api/pulse', wrap(async (req, res) => {
-  if (isSuper(req.user)) tplCheck().catch(() => {});
+  if (isBoss(req.user) || can(req.user, 'wa_bulk')) tplCheck().catch(() => {});   // templates waiting for Meta: answer shows without opening Setup
   const r = (await q('SELECT COALESCE(MAX(id),0)::int last, COUNT(*) FILTER (WHERE NOT read)::int unread FROM notifications WHERE user_id=$1', [req.user.id])).rows[0];
   res.set('Cache-Control', 'no-store').json({ v: VER, last: r.last, unread: r.unread, nb: null, chat: can(req.user, 'chat') ? await chatUnread(req.user.id).catch(() => 0) : 0, wa: can(req.user, 'whatsapp') ? await waUnread(req.user).catch(() => 0) : 0, wa_last: can(req.user, 'whatsapp') ? ((await q('SELECT COALESCE(MAX(id),0)::int n FROM wa_messages').catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n) : 0, chat_last: (await q('SELECT COALESCE(MAX(id),0)::int n FROM chat_messages')).rows[0].n });
 }));
@@ -1236,11 +1236,22 @@ app.post('/api/services/:id/done', techOnly, wrap(async (req, res) => {
   if (!['Free', 'Paid', 'Billing', 'Later'].includes(billing)) return res.status(400).json({ error: 'Choose Free, Paid, Pay later or Billing' });
   { s.__by = req.user.name; const e = await matUsed(s, b.used, b.prices); if (e) return res.status(400).json({ error: e }); }
   const wantBill = !!b.make_bill && billing !== 'Billing';
+  const newBill = b.gst !== undefined && billing !== 'Billing';   // v69 app: one GST switch for the whole bill + service charge
+  if (newBill) { await matInit(); await q('UPDATE services SET bill_gst=$2, svc_charge=$3 WHERE id=$1', [s.id, svcGstOn(b.gst), billing === 'Free' ? 0 : money(b.charge)]); }
   if (wantBill && (!/^data:image\/png;base64,/.test(b.sign_tech || '') || !/^data:image\/png;base64,/.test(b.sign_cust || ''))) return res.status(400).json({ error: 'Both signatures are needed to make the bill — engineer and customer' });
   if ((await q(`SELECT 1 FROM svc_materials WHERE service_id=$1 AND status='requested'`, [s.id])).rows.length) return res.status(400).json({ error: 'Some extra material is still waiting for admin to add it. Ask admin to add it first.' });
   if (billing === 'Paid' || billing === 'Later' || (wantBill && billing !== 'Free')) {   // every used material needs its price
     const miss = (await q(`SELECT name FROM svc_materials WHERE service_id=$1 AND status='issued' AND COALESCE(used,issued)>0 AND (COALESCE(rate,0)<=0 OR price_incl IS NULL)`, [s.id])).rows;
     if (miss.length) return res.status(400).json({ error: `Enter the price (and with / without GST) for: ${miss.map(m => m.name).join(', ')}` });
+  }
+  if (newBill && billing === 'Paid') {   // customer paid less than products + service charge → admin must approve the discount first
+    const C = await svcCalc(s.id, svcGstOn(b.gst), b.charge), rec = Math.round((money(b.amount) + (+s.amount_received || 0)) * 100) / 100;
+    const dr = (await q('SELECT disc_req FROM services WHERE id=$1', [s.id])).rows[0].disc_req, disc = dr && dr.status === 'approved' && Math.abs(+dr.total - C.total) < 0.01 ? +dr.discount : 0;
+    if (rec + disc < C.total - 0.009) {
+      const short = Math.round((C.total - rec) * 100) / 100;
+      return res.status(400).json({ error: dr && dr.status === 'approved' ? `The amounts changed after the discount was approved — ask admin again (short ₹${short})` : `Received ₹${rec} is less than the total ₹${C.total} — ask Admin / Super Admin to approve a ₹${short} discount first`, need_approval: true, short, total: C.total, received: rec });
+    }
+    b._discount = disc;
   }
   if (wantBill) await workBillMake(s, b, req.user);
   if (billing === 'Later') {   // engineer does not know the charge: office fixes the amount and collects it later
@@ -1745,7 +1756,7 @@ app.get('/api/me/links', wrap(async (req, res) => {
   res.set('Cache-Control', 'no-store').json({ token: tok });
 }));
 // Siri Shortcut / Google Assistant: GET or POST /hook/<personal-key>/remind?text=…  → speaks back the confirmation
-app.use(['/cal/', '/hook/', '/d/'], wrap(async (req, res, next) => {
+app.use(['/cal/', '/hook/', '/d/', '/sr/'], wrap(async (req, res, next) => {
   const tok = decodeURIComponent(req.path.split('/')[1] || ''), co = await coById(coFromTok(tok));
   if (co && co.id !== 1) CTX.enterWith({ s: co.schema, c: co.id }); next();
 }));
@@ -1887,7 +1898,7 @@ app.get('/api/backup/download', superOnly, wrap(async (req, res) => {
 const matCan = u => isSuper(u) || can(u, 'service_create') || can(u, 'service_edit') || can(u, 'billing');
 const MQ = v => Math.max(0, Math.round((+v || 0) * 1000) / 1000);
 async function matInit() {
-  if (ACC_READY.has('mat2' + coId())) return;
+  if (ACC_READY.has('mat3' + coId())) return;
   await q(`CREATE TABLE IF NOT EXISTS svc_materials (id SERIAL PRIMARY KEY, service_id INT NOT NULL REFERENCES services(id) ON DELETE CASCADE, product_id INT, name TEXT NOT NULL, unit TEXT,
     issued NUMERIC(12,3) DEFAULT 0, used NUMERIC(12,3), returned NUMERIC(12,3) DEFAULT 0, rate NUMERIC(12,2) DEFAULT 0, note TEXT, status TEXT DEFAULT 'issued', requested_by TEXT, added_by TEXT, created_at TIMESTAMPTZ DEFAULT now());
     CREATE INDEX IF NOT EXISTS idx_svcmat ON svc_materials(service_id);
@@ -1896,8 +1907,17 @@ async function matInit() {
     ALTER TABLE services ADD COLUMN IF NOT EXISTS mat_returned_by TEXT;
     ALTER TABLE svc_materials ADD COLUMN IF NOT EXISTS price_incl BOOLEAN;
     ALTER TABLE svc_materials ADD COLUMN IF NOT EXISTS tax NUMERIC(5,2) DEFAULT 18;
-    ALTER TABLE services ADD COLUMN IF NOT EXISTS bill_kind TEXT;`);
-  ACC_READY.add('mat2' + coId());
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS bill_kind TEXT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS bill_gst BOOLEAN;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS svc_charge NUMERIC(12,2);
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS bill_discount NUMERIC(12,2) DEFAULT 0;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS disc_req JSONB;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS rep_token TEXT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS rep_wait_thread INT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS rep_base TEXT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS rep_sent_at TIMESTAMPTZ;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_svc_rep_token ON services(rep_token);`);
+  ACC_READY.add('mat3' + coId());
 }
 async function matInfo(sid) {
   await matInit();
@@ -2052,61 +2072,133 @@ app.get('/api/materials/pending', wrap(async (req, res) => {
     FROM svc_materials m JOIN services s ON s.id=m.service_id LEFT JOIN customers c ON c.id=s.customer_id LEFT JOIN users t ON t.id=s.technician_id WHERE ${w.join(' AND ')} GROUP BY s.id, c.company, c.name, t.name ORDER BY s.work_done_on DESC NULLS LAST LIMIT 100`, p)).rows;
   res.json({ items: rows });
 }));
+// ---------- v69 bill: one GST switch (Yes = GST on every product + service charge, No = no GST anywhere) ----------
+const SVC_GST = 18;   // GST % on the service charge
+const svcGstOn = v => v === true || v === 'yes' || v === 'true' || v === 1;
+async function svcCalc(sid, gst, charge, free) {   // → lines for the bill + totals (prices are typed without GST)
+  await matInit();
+  const mats = (await q(`SELECT id, name, unit, used, issued, rate, tax FROM svc_materials WHERE service_id=$1 AND status='issued' ORDER BY id`, [sid])).rows;
+  const lines = mats.map(m => { const qn = MQ(m.used ?? m.issued), rate = free ? 0 : +m.rate || 0, t = gst ? +(m.tax ?? 18) : 0;
+    return { d: m.name + (m.unit ? ` (${m.unit})` : ''), q: qn, ex: rate, tax: gst ? t : null, r: r2(rate * (1 + t / 100)), incl: false }; }).filter(i => i.q > 0);
+  const mat = r2(lines.reduce((a, i) => a + i.q * i.ex, 0)), matGst = r2(lines.reduce((a, i) => a + i.q * (i.r - i.ex), 0));
+  charge = free ? 0 : money(charge); const chGst = gst ? r2(charge * SVC_GST / 100) : 0;
+  if (charge > 0) lines.push({ d: 'Service charge', q: 1, ex: charge, tax: gst ? SVC_GST : null, r: r2(charge + chGst), incl: false, svc: 1 });
+  return { lines, mat, matGst, charge, chGst, gst: r2(matGst + chGst), total: r2(lines.reduce((a, i) => a + i.q * i.r, 0)) };
+}
+// engineer: customer paid less than the total → ask Admin / Super Admin to approve the difference as a discount
+app.post('/api/services/:id/discount-request', techOnly, wrap(async (req, res) => {
+  const s = await mine(req, res); if (!s) return;
+  if (s.status !== 'On-Process') return res.status(400).json({ error: 'Job is not in progress' });
+  const b = req.body || {}; s.__by = req.user.name;
+  { const e = await matUsed(s, b.used, b.prices); if (e) return res.status(400).json({ error: e }); }
+  const gst = svcGstOn(b.gst); await q('UPDATE services SET bill_gst=$2, svc_charge=$3 WHERE id=$1', [s.id, gst, money(b.charge)]);
+  const C = await svcCalc(s.id, gst, b.charge), rec = r2(money(b.received) + (+s.amount_received || 0)), short = r2(C.total - rec);
+  if (short <= 0) return res.status(400).json({ error: 'The amount received covers the total — no approval needed' });
+  const dr = { status: 'pending', total: C.total, received: rec, short, gst, by: req.user.name, by_id: req.user.id, at: new Date().toISOString(), reason: String(b.reason || '').trim().slice(0, 300) || null };
+  await q('UPDATE services SET disc_req=$2 WHERE id=$1', [s.id, JSON.stringify(dr)]);
+  await log(s.id, req.user.name, `🙏 Asked for discount approval: total ₹${C.total}, customer paid ₹${rec}, short ₹${short}${dr.reason ? ' — ' + dr.reason : ''}`);
+  await notify(await admins(s.brand_id), '🙏 Discount approval needed', `${req.user.name} · #${s.ticket_no} (${s.customer}): total ₹${C.total}, customer paid ₹${rec}. Approve ₹${short} discount?${dr.reason ? ' — ' + dr.reason : ''}`, s.id);
+  res.json({ ok: true, disc_req: dr });
+}));
+// Admin / Super Admin: approve (the discount can be changed) or reject
+app.post('/api/services/:id/discount-decision', wrap(async (req, res) => {
+  if (!isBoss(req.user)) return res.status(403).json({ error: 'Only the Admin / Super Admin can approve a discount' });
+  await matInit();
+  const s = (await q(`${SELECT} WHERE s.id=$1`, [req.params.id])).rows[0]; if (!s) return res.status(404).json({ error: 'Not found' });
+  if (!brandOK(req.user, s)) return res.status(403).json({ error: 'This ticket belongs to another brand' });
+  const dr = s.disc_req, b = req.body || {}; if (!dr || dr.status !== 'pending') return res.status(400).json({ error: 'No discount request is waiting' });
+  if (b.reject) { dr.status = 'rejected'; dr.note = String(b.note || '').trim().slice(0, 300) || null; }
+  else { const d = r2(money(b.discount ?? dr.short)); if (d <= 0) return res.status(400).json({ error: 'Enter the discount amount' }); if (d > +dr.total) return res.status(400).json({ error: 'Discount cannot be more than the total' }); dr.status = 'approved'; dr.discount = d; }
+  dr.decided_by = req.user.name; dr.decided_at = new Date().toISOString();
+  await q('UPDATE services SET disc_req=$2 WHERE id=$1', [s.id, JSON.stringify(dr)]);
+  await log(s.id, req.user.name, dr.status === 'approved' ? `✅ Discount ₹${dr.discount} approved (total ₹${dr.total}, paid ₹${dr.received})` : `❌ Discount not approved${dr.note ? ' — ' + dr.note : ''}`);
+  await notify([s.technician_id, s.helper_id].filter(Boolean), dr.status === 'approved' ? '✅ Discount approved — make the bill' : '❌ Discount not approved',
+    dr.status === 'approved' ? `#${s.ticket_no}: ${req.user.name} approved ₹${dr.discount} discount. Generate the bill now.` : `#${s.ticket_no}: ${req.user.name} did not approve the discount${dr.note ? ' — ' + dr.note : ''}. Collect the balance ₹${dr.short}.`, s.id);
+  res.json({ ok: true, disc_req: dr });
+}));
 // work bill: used materials + service charge, signed by engineer and customer
 // one unit price "with GST" or "without GST" → both (paise kept)
 const gstOf = (v, incl, t) => { v = +v || 0; t = +t || 0; const ex = incl ? v / (1 + t / 100) : v, inc = incl ? v : v * (1 + t / 100); return { ex: Math.round(ex * 100) / 100, inc: Math.round(inc * 100) / 100 }; };
 async function workBillMake(s, b, u) {
-  const mats = (await q(`SELECT name, unit, used, issued, rate, price_incl, tax FROM svc_materials WHERE service_id=$1 AND status='issued' ORDER BY id`, [s.id])).rows;
   const free = b.billing === 'Free';
-  const items = mats.map(m => { const g = gstOf(free ? 0 : +m.rate, m.price_incl !== false, +(m.tax ?? 18)); return { d: m.name + (m.unit ? ` (${m.unit})` : ''), q: MQ(m.used ?? m.issued), r: g.inc, ex: g.ex, tax: +(m.tax ?? 18), incl: m.price_incl !== false }; }).filter(i => i.q > 0);
-  const charge = free ? 0 : money(b.charge); if (charge > 0) items.push({ d: 'Service charge', q: 1, r: charge });
-  const total = Math.round(items.reduce((t, i) => t + i.q * i.r, 0) * 100) / 100;
+  let items, total, disc = 0;
+  if (b.gst !== undefined) {   // v69: one GST switch, prices typed without GST, approved discount taken off
+    const C = await svcCalc(s.id, svcGstOn(b.gst), b.charge, free); items = C.lines; disc = free ? 0 : Math.min(C.total, money(b._discount)); total = r2(C.total - disc);
+  } else {
+    const mats = (await q(`SELECT name, unit, used, issued, rate, price_incl, tax FROM svc_materials WHERE service_id=$1 AND status='issued' ORDER BY id`, [s.id])).rows;
+    items = mats.map(m => { const g = gstOf(free ? 0 : +m.rate, m.price_incl !== false, +(m.tax ?? 18)); return { d: m.name + (m.unit ? ` (${m.unit})` : ''), q: MQ(m.used ?? m.issued), r: g.inc, ex: g.ex, tax: +(m.tax ?? 18), incl: m.price_incl !== false }; }).filter(i => i.q > 0);
+    const charge = free ? 0 : money(b.charge); if (charge > 0) items.push({ d: 'Service charge', q: 1, r: charge, svc: 1 });
+    total = Math.round(items.reduce((t, i) => t + i.q * i.r, 0) * 100) / 100;
+  }
   const no = s.bill_no || (await q(`SELECT COALESCE(MAX(bill_no),1000)+1 n FROM services`)).rows[0].n;
-  const kind = ['Bill of Material', 'Supply of Material', 'Quotation'].includes(b.doc_kind) ? b.doc_kind : 'Bill of Material';
-  await q(`UPDATE services SET bill_items=$2, bill_total=$3, bill_no=$4, bill_state='Billed', billed_at=now(), bill_note=COALESCE(bill_note,$5), bill_kind=$6 WHERE id=$1`, [s.id, JSON.stringify(items), total, no, free ? 'Free service' : null, kind]);
+  const kind = ['Service Report', 'Bill of Material', 'Supply of Material', 'Quotation'].includes(b.doc_kind) ? b.doc_kind : 'Service Report';
+  await q(`UPDATE services SET bill_items=$2, bill_total=$3, bill_no=$4, bill_state='Billed', billed_at=now(), bill_note=COALESCE(bill_note,$5), bill_kind=$6, bill_discount=$7, rep_token=COALESCE(rep_token,$8) WHERE id=$1`,
+    [s.id, JSON.stringify(items), total, no, free ? 'Free service' : null, kind, disc, coPrefix() + crypto.randomBytes(12).toString('base64url')]);
   for (const [k, st] of [['sign_tech', 'SignTech'], ['sign_cust', 'SignCust']]) {
     const m = /^data:(image\/png);base64,([A-Za-z0-9+/=]+)$/.exec(b[k] || ''); if (!m) continue;
     const buf = Buffer.from(m[2], 'base64'); if (buf.length > 1.5e6) continue;
     await q('DELETE FROM service_photos WHERE service_id=$1 AND stage=$2', [s.id, st]);
     await q('INSERT INTO service_photos(service_id,stage,caption,mime,data,uploaded_by) VALUES($1,$2,$3,$4,$5,$6)', [s.id, st, st === 'SignTech' ? u.name : (String(b.cust_name || '').slice(0, 80) || s.customer), m[1], buf, u.name]);
   }
-  await log(s.id, u.name, `🧾 ${kind} #${no} made on site · ₹${total} · signed by engineer and customer`);
+  await log(s.id, u.name, `🧾 ${kind} #${no} made on site · ₹${total}${disc ? ` (after ₹${disc} approved discount)` : ''} · signed by engineer and customer`);
   return { no, total };
 }
 app.get('/api/services/:id/workbill', wrap(async (req, res) => {
   const s = await mine(req, res); if (!s) return;
+  res.set('Content-Type', 'text/html; charset=utf-8').send(await workBillHTML(s));
+}));
+// the customer's link (no login): /sr/<token> — sent on WhatsApp after the bill is made
+app.get('/sr/:token', wrap(async (req, res) => {
+  await matInit();
+  const r = (await q('SELECT id FROM services WHERE rep_token=$1', [String(req.params.token || '')])).rows[0];
+  if (!r) return res.status(404).set('Content-Type', 'text/html; charset=utf-8').send('<p style="font-family:sans-serif;padding:30px">This service report link is not valid.</p>');
+  const s = (await q(`${SELECT} WHERE s.id=$1`, [r.id])).rows[0];
+  res.set({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }).send(await workBillHTML(s));
+}));
+async function workBillHTML(s) {
   const sv = (await q('SELECT * FROM services WHERE id=$1', [s.id])).rows[0];
   const sig = (await q(`SELECT stage, caption, mime, data, created_at FROM service_photos WHERE service_id=$1 AND stage IN ('SignTech','SignCust')`, [s.id])).rows, S = {};
   sig.forEach(x => { S[x.stage] = x; });
   const br = await q('SELECT legal_name, gstin, address, phone, email, logo, logo_mime FROM bl_brand WHERE brand_id=$1', [sv.brand_id]).then(r => r.rows[0] || {}).catch(() => ({}));
-  const mat = await matInfo(s.id), items = Array.isArray(sv.bill_items) ? sv.bill_items : [], total = items.reduce((t, i) => t + (+i.q || 0) * (+i.r || 0), 0);
+  const mat = await matInfo(s.id), items = Array.isArray(sv.bill_items) ? sv.bill_items : [], total = Math.round((items.reduce((t, i) => t + (+i.q || 0) * (+i.r || 0), 0) - (+sv.bill_discount || 0)) * 100) / 100;
   const E = v => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const R = n => '₹' + (+n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const when = d => d ? new Date(d).toLocaleString('en-IN', { timeZone: TZ, dateStyle: 'medium', timeStyle: 'short' }) : '';
   const img = x => x ? `<img src="data:${x.mime};base64,${x.data.toString('base64')}" alt="">` : '<div class="nosig">Not signed</div>';
   const pay = sv.billing_type === 'Free' ? 'Free service' : sv.billing_type === 'Pay Later' ? 'Pay later — to be collected by the office' : sv.billing_type === 'Paid' ? `Paid on site · ${sv.pay_mode || ''} ${R((+sv.amount_received || 0) + (+sv.bank_amount || 0))}` : sv.status === 'Resolved' ? 'Paid' : 'Payment pending';
-  const left = mat.unreturned;
-  res.set('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${E(sv.bill_kind || 'Work bill')} #${E(sv.bill_no || '')} · Ticket #${s.ticket_no}</title>
+  const left = mat.unreturned, kind = sv.bill_kind || 'Service Report', noGst = sv.bill_gst === false, disc = +sv.bill_discount || 0;
+  const paidNow = (+sv.amount_received || 0) + (+sv.bank_amount || 0);
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${E(kind)} #${E(sv.bill_no || '')} · Ticket #${s.ticket_no}</title>
 <style>body{font-family:-apple-system,Segoe UI,Arial,sans-serif;margin:0;background:#f4f2ee;color:#1d1d20}.pg{max-width:760px;margin:18px auto;background:#fff;border-radius:14px;padding:26px 28px;box-shadow:0 6px 24px rgba(0,0,0,.08)}
+.ttl{text-align:center;font-size:24px;font-weight:900;letter-spacing:.14em;margin:0 0 14px;color:#1d1d20}.ttl small{display:block;font-size:11px;letter-spacing:.08em;color:#999;font-weight:600;margin-top:2px}.sum td{font-size:14px}.sum .dsc td{color:#0f7b3f}.bal td{font-weight:700;color:#b3261e}
 .hd{display:flex;gap:14px;align-items:center;border-bottom:3px solid #e3aa2b;padding-bottom:14px}.hd img{max-height:56px;max-width:140px}.hd h1{margin:0;font-size:22px}.m{color:#666;font-size:13px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px}.bx{background:#faf8f3;border-radius:10px;padding:12px 14px}.bx small{display:block;color:#888;font-size:11px;text-transform:uppercase;letter-spacing:.06em;margin-bottom:4px}
 table{width:100%;border-collapse:collapse;margin-top:18px}th,td{padding:9px 8px;border-bottom:1px solid #eee;text-align:left;font-size:14px}th{font-size:11.5px;color:#777;text-transform:uppercase;letter-spacing:.05em}td:nth-child(n+2),th:nth-child(n+2){text-align:right}.tot td{font-weight:800;font-size:17px;border-bottom:0}
 .sig{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:22px}.sig div.s{border:1px dashed #ccc;border-radius:10px;padding:8px;text-align:center}.sig img{max-width:100%;height:90px;object-fit:contain}.sig b{display:block;font-size:13px;margin-top:4px}.nosig{height:90px;display:grid;place-items:center;color:#aaa}
 .left{margin-top:16px;border:1px solid #f0c36d;background:#fff8e6;border-radius:10px;padding:10px 14px;font-size:13.5px}.pay{margin-top:12px;font-weight:700}.btn{display:inline-block;margin:14px auto 0;background:#1d1d20;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;cursor:pointer}
-@media print{body{background:#fff}.pg{box-shadow:none;margin:0;border-radius:0}.np{display:none}}@media(max-width:560px){.two,.sig{grid-template-columns:1fr}.pg{padding:18px;margin:0;border-radius:0}}</style></head><body><div class="pg">
+@media print{body{background:#fff}.pg{box-shadow:none;margin:0;border-radius:0}.np{display:none}}@media(max-width:560px){.two,.sig{grid-template-columns:1fr}.pg{padding:18px;margin:0;border-radius:0}th,td{padding:8px 4px;font-size:13px}}</style></head><body><div class="pg">
+<h2 class="ttl">${E(kind.toUpperCase())}${noGst ? '<small>Without GST</small>' : ''}</h2>
 <div class="hd">${br.logo ? `<img src="data:${br.logo_mime};base64,${br.logo.toString('base64')}" alt="">` : ''}<div><h1>${E(br.legal_name || s.brand || '')}</h1><div class="m">${E(br.address || '')}${br.phone ? ' · ' + E(br.phone) : ''}${br.gstin ? ' · GSTIN ' + E(br.gstin) : ''}</div></div></div>
-<div class="two"><div class="bx"><small>${E(sv.bill_kind || 'Work bill')}</small><b>#${E(sv.bill_no || '—')}</b> · Ticket #${s.ticket_no}<div class="m">${when(sv.billed_at || sv.work_done_on || new Date())}</div><div class="m">Engineer: ${E(s.technician || '')}${s.helper ? ' + ' + E(s.helper) : ''}</div></div>
+<div class="two"><div class="bx"><small>${E(kind)}</small><b>#${E(sv.bill_no || '—')}</b> · Ticket #${s.ticket_no}<div class="m">${when(sv.billed_at || sv.work_done_on || new Date())}</div><div class="m">Engineer: ${E(s.technician || '')}${s.helper ? ' + ' + E(s.helper) : ''}</div></div>
 <div class="bx"><small>Customer</small><b>${E(s.customer || '')}</b>${s.customer_company ? `<div>${E(s.customer_company)}</div>` : ''}<div class="m">${E(s.phone || '')}</div><div class="m">${E(s.address || '')}</div></div></div>
 <div class="m" style="margin-top:12px">${E(s.service_type || '')} · ${E(s.request_details || '')}${sv.completion_note ? '<br>Work done: ' + E(sv.completion_note) : ''}</div>
-${(() => { const gl = items.map(i => { const q2 = +i.q || 0, ex = i.ex != null ? +i.ex : +i.r, amt = q2 * (+i.r || 0), tx = i.tax != null ? +i.tax : 0, taxable = Math.round(q2 * ex * 100) / 100; return { ...i, q2, ex, amt, tx, taxable, gst: Math.round((amt - taxable) * 100) / 100 }; });
-  const T = gl.reduce((a, x) => ({ taxable: a.taxable + x.taxable, gst: a.gst + x.gst }), { taxable: 0, gst: 0 });
-  return `<table><tr><th>Material / work</th><th>Qty</th><th>Rate (excl. GST)</th><th>GST</th><th>Amount</th></tr>${gl.map(i => `<tr><td>${E(i.d)}${i.tax != null ? `<div class="m">${i.incl ? 'Price incl. GST' : 'Price + GST'}</div>` : ''}</td><td>${i.q2}</td><td>${R(i.ex)}</td><td>${i.tax != null ? `${i.tx}%<div class="m">${R(i.gst)}</div>` : '—'}</td><td>${R(i.amt)}</td></tr>`).join('') || '<tr><td colspan="5" class="m">No materials</td></tr>'}
-<tr><td colspan="4">Taxable value</td><td>${R(T.taxable)}</td></tr>${T.gst > 0.004 ? `<tr><td colspan="4">CGST</td><td>${R(T.gst / 2)}</td></tr><tr><td colspan="4">SGST</td><td>${R(T.gst / 2)}</td></tr>` : ''}
-<tr class="tot"><td colspan="4">Total</td><td>${R(total)}</td></tr></table>`; })()}<div class="pay">${E(pay)}</div>
+${(() => { const gl = items.map(i => { const q2 = +i.q || 0, ex = i.ex != null ? +i.ex : +i.r, amt = q2 * (+i.r || 0), tx = i.tax != null ? +i.tax : 0, taxable = Math.round(q2 * ex * 100) / 100; return { ...i, q2, ex, amt, tx, taxable, gst: Math.round((amt - taxable) * 100) / 100, sv: !!i.svc || i.d === 'Service charge' }; });
+  const T = gl.reduce((a, x) => ({ taxable: a.taxable + x.taxable, gst: a.gst + x.gst, prod: a.prod + (x.sv ? 0 : x.taxable), chg: a.chg + (x.sv ? x.taxable : 0) }), { taxable: 0, gst: 0, prod: 0, chg: 0 });
+  const C = noGst ? 3 : 4, row = (l, v, c = '') => `<tr class="${c}"><td colspan="${C}">${l}</td><td>${v}</td></tr>`;
+  const head = noGst ? '<th>Product / work</th><th>Qty</th><th>Rate</th><th>Amount</th>' : '<th>Product / work</th><th>Qty</th><th>Rate (excl. GST)</th><th>GST</th><th>Amount</th>';
+  const body = gl.map(i => noGst ? `<tr><td>${E(i.d)}</td><td>${i.q2}</td><td>${R(i.ex)}</td><td>${R(i.amt)}</td></tr>`
+    : `<tr><td>${E(i.d)}</td><td>${i.q2}</td><td>${R(i.ex)}</td><td>${i.tax != null ? `${i.tx}%<div class="m">${R(i.gst)}</div>` : '—'}</td><td>${R(i.amt)}</td></tr>`).join('') || `<tr><td colspan="${C + 1}" class="m">No products used</td></tr>`;
+  const dr = sv.disc_req && sv.disc_req.status === 'approved' ? sv.disc_req : null, bal = Math.round((total - paidNow) * 100) / 100;
+  return `<table><tr>${head}</tr>${body}</table><table class="sum">
+${row('Products / material total', R(T.prod))}${row('Service charge', R(T.chg))}
+${noGst ? '' : row('Taxable value', R(T.taxable)) + (T.gst > 0.004 ? row('CGST', R(T.gst / 2)) + row('SGST', R(T.gst / 2)) : '')}
+${disc > 0 ? row(`Discount${dr && dr.decided_by ? ` <span class="m">(approved by ${E(dr.decided_by)})</span>` : ''}`, '− ' + R(disc), 'dsc') : ''}
+<tr class="tot"><td colspan="${C}">Total${noGst ? '' : ' (incl. GST)'}</td><td>${R(total)}</td></tr>
+${sv.billing_type === 'Paid' ? row('Received', R(paidNow)) + (bal > 0.004 ? row('Balance', R(bal), 'bal') : '') : ''}</table>`; })()}<div class="pay">${E(pay)}</div>
 ${left.length ? `<div class="left">📦 <b>Material not used</b> (returned to the office): ${left.map(x => `${E(x.name)} × ${x.qty}`).join(', ')}</div>` : ''}
 <div class="sig"><div class="s">${img(S.SignTech)}<b>Engineer · ${E((S.SignTech || {}).caption || s.technician || '')}</b></div><div class="s">${img(S.SignCust)}<b>Customer · ${E((S.SignCust || {}).caption || s.customer || '')}</b></div></div>
-<div class="np" style="text-align:center"><button class="btn" onclick="print()">🖨 Print / Save PDF</button></div></div></body></html>`);
-}));
+<div class="np" style="text-align:center"><button class="btn" onclick="print()">🖨 Print / Save PDF</button></div></div></body></html>`;
+}
 // ---------- 🏦 Accounts: closing balance of every cash / bank account + one timeline of money in and out ----------
 const accOK = u => isSuper(u) || can(u, 'billing') || can(u, 'pay_overview');
 const accEdit = u => isSuper(u) || can(u, 'billing');
@@ -3585,7 +3677,25 @@ app.delete('/api/notes/:id', wrap(async (req, res) => {
 // =====================================================================
 // Every WhatsApp number is a row in wa_numbers: brand + purpose (Sales / Service), its own Phone number ID,
 // optional own WhatsApp Business Account (WABA) and token. Staff see only the numbers of their own brand.
-const WA_RATES = { service: 0.115, utility: 0.115, marketing: 0.8631, authentication: 0.115, free: 1000, gst: 0.18 };   // Meta India card (Oct 2026), ₹ per message
+// free monthly allowance shown to staff (no rupee amounts): template messages from chats and bulk messages, each 1,000 a month.
+// Change with WA_FREE_TEMPLATES / WA_FREE_BULK in Render → Environment (0 = no limit).
+const waLim = (k, d) => { const v = process.env[k]; return v === undefined || v === '' || isNaN(+v) ? d : Math.max(0, Math.floor(+v)); };
+const WA_FREE = { template: waLim('WA_FREE_TEMPLATES', 1000), bulk: waLim('WA_FREE_BULK', 1000) };
+async function waQuota() {   // this month (India time): template messages sent from chats, bulk messages sent + still waiting in campaigns
+  const m = (await todayIST()).slice(0, 7), M = `to_char(%s AT TIME ZONE '${TZ}','YYYY-MM')=$1`;
+  const tpl = (await q(`SELECT COUNT(*)::int n FROM wa_messages m WHERE m.dir='out' AND m.type='template' AND COALESCE(m.status,'')<>'failed' AND ${M.replace('%s', 'm.created_at')}
+    AND NOT EXISTS (SELECT 1 FROM wa_campaign_rcpt r WHERE r.msg_id=m.id)`, [m])).rows[0].n;
+  const bk = (await q(`SELECT COUNT(*) FILTER (WHERE r.status='sent' AND ${M.replace('%s', 'r.sent_at')})::int sent,
+    COUNT(*) FILTER (WHERE r.status='queued' AND c.status IN ('Sending','Scheduled','Paused'))::int queued FROM wa_campaign_rcpt r JOIN wa_campaigns c ON c.id=r.campaign_id`, [m])).rows[0];
+  const box = (used, free, queued = 0) => ({ used, queued, free, left: free ? Math.max(0, free - used - queued) : null, unlimited: !free });
+  const [y, mo] = m.split('-').map(Number), next = new Date(Date.UTC(mo === 12 ? y + 1 : y, mo === 12 ? 0 : mo, 1));
+  return { month: m, resets: next.toISOString().slice(0, 10), template: box(tpl, WA_FREE.template), bulk: box(bk.sent, WA_FREE.bulk, bk.queued) };
+}
+const waResets = d => new Date(d + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+async function waTplLimit() {   // → error text when this month's free template messages are used up
+  const Q = await waQuota(); if (Q.template.unlimited || Q.template.left > 0) return null;
+  return `This month’s ${Q.template.free.toLocaleString('en-IN')} free template messages are used up — they start again on ${waResets(Q.resets)}`;
+}
 async function waDb() { try { return JSON.parse(((await q(`SELECT v FROM settings WHERE k='wa_cfg'`)).rows[0] || {}).v || '{}'); } catch (e) { return {}; } }
 async function waCfg(fresh) {
   if (ST().WA_CFG && !fresh) return ST().WA_CFG;
@@ -3652,11 +3762,14 @@ async function initWA() {
     await q(`UPDATE users SET permissions = (SELECT ARRAY(SELECT DISTINCT unnest(permissions || ARRAY['whatsapp']))) WHERE role IN ('Admin','Sales')`);
     await q(`INSERT INTO settings(k,v) VALUES('wa_perm_v1','1') ON CONFLICT (k) DO NOTHING`);
   }
-  if (!(await q(`SELECT 1 FROM wa_numbers LIMIT 1`)).rows.length) {   // the first two numbers (Version 14–20 setup) become rows
-    const db = await waDb();
-    await q(`INSERT INTO wa_numbers(key,purpose,brand_id,phone_id,number,auto_lead,sort) VALUES('sales','sales',$1,$2,$3,$4,1),('service','service',$5,$6,$7,true,2) ON CONFLICT (key) DO NOTHING`,
-      [+db.sales_brand_id || null, db.sales_phone_id || null, db.sales_number || null, db.auto_lead !== false, +db.service_brand_id || null, db.service_phone_id || null, db.service_number || null]);
+  if (!(await q(`SELECT 1 FROM wa_numbers LIMIT 1`)).rows.length) {   // the first two numbers (Version 14–20 setup) become rows — only if they were really set up
+    const db = await waDb(), E = process.env;
+    if (db.sales_phone_id || E.WA_SALES_PHONE_ID) await q(`INSERT INTO wa_numbers(key,purpose,brand_id,phone_id,number,auto_lead,sort) VALUES('sales','sales',$1,$2,$3,$4,1) ON CONFLICT (key) DO NOTHING`, [+db.sales_brand_id || null, db.sales_phone_id || null, db.sales_number || null, db.auto_lead !== false]);
+    if (db.service_phone_id || E.WA_SERVICE_PHONE_ID) await q(`INSERT INTO wa_numbers(key,purpose,brand_id,phone_id,number,auto_lead,sort) VALUES('service','service',$1,$2,$3,true,2) ON CONFLICT (key) DO NOTHING`, [+db.service_brand_id || null, db.service_phone_id || null, db.service_number || null]);
   }
+  // empty "Sales" / "Service" rows made automatically by older versions (no Phone number ID, no chats) are removed
+  for (const [k, e] of [['sales', 'WA_SALES_PHONE_ID'], ['service', 'WA_SERVICE_PHONE_ID']]) if (!process.env[e])
+    await q(`DELETE FROM wa_numbers n WHERE n.key=$1 AND COALESCE(n.phone_id,'')='' AND COALESCE(n.token,'')='' AND NOT EXISTS (SELECT 1 FROM wa_threads t WHERE t.line=n.key)`, [k]);
   await waCfg(true);
 }
 const waNeed = need('whatsapp');
@@ -3737,6 +3850,7 @@ async function waIncoming(v) {
     await waInboxInit();
     if ((t.status || 'open') === 'closed') await q(`UPDATE wa_threads SET status='open', closed_at=NULL WHERE id=$1`, [t.id]);
     waAuto(n, t, m.id).catch(e => console.error('wa auto-reply', e.message));
+    if (n.enabled && waReady(n)) svcRepAuto(n, t).catch(e => console.error('wa service report', e.message));
     if (type === 'text' && /^\s*(stop|unsubscribe|stop all|optout|opt out)\s*[.!]?\s*$/i.test(body || '')) await q(`INSERT INTO wa_optout(phone,how) VALUES($1,'Replied STOP') ON CONFLICT (phone) DO NOTHING`, [waDigits(m.from)]);
     else if (type === 'text' && /^\s*(start|subscribe)\s*[.!]?\s*$/i.test(body || '')) await q('DELETE FROM wa_optout WHERE phone=$1', [waDigits(m.from)]);
     if (media) waFetchMedia(ins.id, media, n.token).catch(e => console.error('wa media', e.message));
@@ -3816,9 +3930,13 @@ async function waFetchMedia(msgId, mediaId, token) {
 const WA_MCOLS = `id, thread_id, dir, wa_id, type, body, mime, fname, lat, lng, status, error, category, template, sent_by_name, reply_to, created_at, (data IS NOT NULL OR media_id IS NOT NULL) has_media, length(data) size`;
 const waOpen = t => !!(t.last_in_at && Date.now() - new Date(t.last_in_at) < 24 * 3600 * 1000);
 const waPub = n => ({ line: n.key, label: n.label, brand: n.brand, brand_id: n.brand_id, purpose: n.purpose, number: n.number, ready: waReady(n), enabled: n.enabled });
+const waUsable = n => !!(n && n.enabled && waReady(n));   // switched on + Phone number ID + token: only these are shown and offered
 app.get('/api/wa/status', waNeed, wrap(async (req, res) => {
-  const c = await waCfg(), mine = await waMineR(req);
-  res.json({ connected: !!c.token || c.numbers.some(n => n.own_token), lines: mine.map(waPub), templates: !!c.waba_id || mine.some(n => n.waba_id) });
+  const c = await waCfg(), mine = await waMineR(req), use = mine.filter(waUsable);
+  // numbers that are not switched on / not connected are hidden here; the Super Admin is told how many need setup
+  const todo = isSuper(req.user) ? mine.filter(n => !waUsable(n)).map(n => ({ label: n.label, why: !n.phone_id ? 'Phone number ID missing' : !n.token ? 'access token missing' : 'switched off' })) : [];
+  res.json({ connected: !!c.token || c.numbers.some(n => n.own_token), lines: use.map(waPub), setup: todo, templates: !!c.waba_id || use.some(n => n.waba_id),
+    bulk: bulkCan(req.user), manage_tpl: waMgr(req.user) });
 }));
 app.get('/api/wa/threads', waNeed, wrap(async (req, res) => {
   await waInboxInit();
@@ -3874,11 +3992,11 @@ app.post('/api/wa/open', waNeed, wrap(async (req, res) => {
   if (b.service_id) { const s = (await q('SELECT c.id, c.name, c.phone, s.brand_id FROM services s JOIN customers c ON c.id=s.customer_id WHERE s.id=$1', [b.service_id])).rows[0]; if (!s) return res.status(404).json({ error: 'Ticket not found' }); phone = s.phone; name = s.name; cust = s.id; brand = brand || s.brand_id; purpose = purpose || 'service'; }
   if (b.customer_id) { const c2 = (await q('SELECT id, name, phone, brand_id FROM customers WHERE id=$1', [b.customer_id])).rows[0]; if (!c2) return res.status(404).json({ error: 'Customer not found' }); phone = phone || c2.phone; name = name || c2.name; cust = c2.id; brand = brand || c2.brand_id; purpose = purpose || 'service'; }
   if (waDigits(phone).length < 11) return res.status(400).json({ error: 'This contact has no valid mobile number' });
-  const c = await waCfg(), mine = c.numbers.filter(n => waSees(req.user, n) && n.enabled);
+  const c = await waCfg(), mine = c.numbers.filter(n => waSees(req.user, n) && waUsable(n));
   let num = null;
   if (b.line) { num = c.by[b.line]; if (!num || !mine.includes(num)) return res.status(403).json({ error: 'You can’t use this WhatsApp number' }); }
   else {
-    if (!mine.length) return res.status(400).json({ error: 'No WhatsApp number is switched on for you — ask the Super Admin' });
+    if (!mine.length) return res.status(400).json({ error: 'No WhatsApp number is connected for you yet — ask the Super Admin (WhatsApp → Setup)' });
     const score = n => (purpose && n.purpose === purpose ? 3 : 0) + (brand && n.brand_id === brand ? 2 : !n.brand_id ? 1 : brand ? -10 : 0);
     const ranked = mine.map(n => ({ n, s: score(n) })).sort((x, y) => y.s - x.s), top = ranked[0].s, best = ranked.filter(x => x.s === top);
     if (mine.length === 1 || (best.length === 1 && top >= 3 && !b.ask)) num = best[0].n;
@@ -3952,6 +4070,7 @@ app.post('/api/wa/threads/:id/send', waNeed, wrap(async (req, res) => {
       const tp = b.template, params = Array.isArray(tp.params) ? tp.params.map(x => String(x || '').slice(0, 900)) : [];
       if (!tp.name) return res.status(400).json({ error: 'Choose a template' });
       if (params.some(x => !x.trim())) return res.status(400).json({ error: 'Fill in every blank in the template' });
+      const lim = await waTplLimit(); if (lim) return res.status(400).json({ error: lim });
       payload = { type: 'template', template: { name: tp.name, language: { code: tp.lang || 'en' }, ...(params.length ? { components: [{ type: 'body', parameters: params.map(x => ({ type: 'text', text: x })) }] } : {}) } };
       row = { ...row, type: 'template', template: tp.name, body: String(tp.preview || tp.name).slice(0, 2000), category: String(tp.category || '').toLowerCase() || null };
     } else {
@@ -4026,12 +4145,14 @@ app.get('/api/wa/templates', waNeed, wrap(async (req, res) => {
   if (!tg.waba) return res.json({ items: [], error: 'Add the WhatsApp Business Account ID in WhatsApp setup to use templates' });
   try {
     let items = await waTplOf(tg.waba, tg.token, !!req.query.fresh);
-    if (!(req.query.all && isSuper(req.user))) items = await waBrandTpl(items.filter(x => x.status === 'APPROVED'), tg.n);
+    // ?all=1 (Super Admin): every template of the account · ?status=all (admins): this brand's templates with Meta's review status
+    if (!(req.query.all && isSuper(req.user))) items = await waBrandTpl(req.query.status === 'all' && (waMgr(req.user) || bulkCan(req.user)) ? items : items.filter(x => x.status === 'APPROVED'), tg.n);
     res.json({ items, waba: isSuper(req.user) ? tg.waba : undefined });
   } catch (e) { res.json({ items: [], error: e.message }); }
 }));
 // Super Admin: create a template from the CRM (Meta reviews it, usually within minutes to a day)
-app.post('/api/wa/templates', superOnly, wrap(async (req, res) => {
+app.post('/api/wa/templates', waNeed, wrap(async (req, res) => {
+  if (!waMgr(req.user)) return res.status(403).json({ error: 'Only the Super Admin / admins can make templates' });
   const b = req.body || {}, tg = await waTplTarget(req, b.line); if (tg.error) return res.status(403).json(tg);
   if (!tg.waba) return res.status(400).json({ error: 'Add the WhatsApp Business Account ID first' });
   const name = String(b.name || '').trim().toLowerCase(), body = String(b.body || '').trim(), cat = String(b.category || 'UTILITY').toUpperCase(), lang = String(b.lang || 'en').trim();
@@ -4063,6 +4184,7 @@ async function tplWatchAdd(x) { const L = (await tplWatch()).filter(y => !(y.nam
 async function tplTold(w, st, reason) {
   const sup = (await q('SELECT id FROM users WHERE active AND role=$1', [SUPER])).rows.map(r => r.id);
   const ok = st === 'APPROVED';
+  Object.keys(WA_TPL).forEach(k => delete WA_TPL[k]);   // the new status shows at once in Send a template / Bulk
   await notify([...new Set([...sup, w.by].filter(Boolean))], ok ? `✅ WhatsApp template approved · ${w.name}` : `❌ WhatsApp template ${st.toLowerCase()} · ${w.name}`,
     ok ? 'Meta approved it — staff can send it now (Send a template / Bulk).' : `Meta said: ${reason || st}. Fix it and send again.`, null, 'watpl:' + (w.line || ''));
 }
@@ -4093,8 +4215,9 @@ async function tplCheck() {   // pending templates: ask Meta (at most every 3 mi
     } catch (e) { /* try again next time */ }
   }
 }
-app.get('/api/wa/templates/watch', superOnly, wrap(async (req, res) => { TPL_CHK.delete(coId()); await tplCheck().catch(() => {}); res.json({ items: (await tplWatch()).reverse() }); }));
-// this month: messages sent and an estimate of Meta's bill, per number
+app.get('/api/wa/templates/watch', waNeed, wrap(async (req, res) => { if (!waMgr(req.user) && !bulkCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  TPL_CHK.delete(coId()); await tplCheck().catch(() => {}); const mine = new Set((await waMine(req.user)).map(n => n.key));
+  res.json({ items: (await tplWatch()).reverse().filter(w => isSuper(req.user) || !w.line || mine.has(w.line)) }); }));
 // ---------- Bulk WhatsApp (campaigns): one message to many people, sent slowly in the background ----------
 const bulkCan = u => isBoss(u) || can(u, 'wa_bulk');
 const bulkTok = (str, r) => String(str || '').replace(/\{(name|first|company|phone)\}/gi, (_, k) => { k = k.toLowerCase(); const nm = (r.name || '').trim();
@@ -4133,7 +4256,6 @@ async function bulkPeople(req, a) {
   for (const r of out) { const d = waDigits(r.phone); if (d.length < 11 || d.length > 15) { bad++; continue; } if (seen.has(d)) { dup++; continue; } seen.add(d); if (opt.has(d)) { stop++; continue; } list.push({ ...r, phone: d }); }
   return { list, dup, bad, stop };
 }
-const bulkCost = (n, cat, mode) => { if (mode !== 'template') return 0; const r = WA_RATES[String(cat || 'marketing').toLowerCase()] ?? WA_RATES.marketing; return Math.round(n * r * (1 + WA_RATES.gst) * 100) / 100; };
 async function bulkBody(req, b) {
   const c = await waCfg(), n = c.by[String(b.line || '')];
   if (!n || !waSees(req.user, n)) return { error: 'Choose the WhatsApp number to send from' };
@@ -4206,17 +4328,18 @@ const CP_STATS = `(SELECT COUNT(*)::int FROM wa_campaign_rcpt r WHERE r.campaign
   (SELECT COUNT(*)::int FROM wa_campaign_rcpt r JOIN wa_messages m ON m.id=r.msg_id WHERE r.campaign_id=c.id AND m.status IN ('delivered','read')) delivered,
   (SELECT COUNT(*)::int FROM wa_campaign_rcpt r JOIN wa_messages m ON m.id=r.msg_id WHERE r.campaign_id=c.id AND m.status='read') read,
   (SELECT COUNT(*)::int FROM wa_campaign_rcpt r WHERE r.campaign_id=c.id AND r.status='sent' AND EXISTS (SELECT 1 FROM wa_messages x WHERE x.thread_id=r.thread_id AND x.dir='in' AND x.created_at>r.sent_at)) replied`;
-const cpPub = c => { const { image, ...x } = c; return { ...x, has_image: !!image, cost: bulkCost(c.sent, c.category, c.mode) }; };
+const cpPub = c => { const { image, ...x } = c; return { ...x, has_image: !!image }; };
 app.post('/api/wa/bulk/preview', waNeed, wrap(async (req, res) => {
   if (!bulkCan(req.user)) return res.status(403).json({ error: 'Only the Admin / Super Admin can send bulk WhatsApp' });
   const b = req.body || {}, P = await bulkPeople(req, b.audience);
   let open = null; if (b.mode === 'text' && b.line) { const ph = P.list.map(r => r.phone); open = ph.length ? (await q(`SELECT COUNT(*)::int n FROM wa_threads WHERE line=$1 AND wa_phone=ANY($2) AND last_in_at>now()-interval '24 hours'`, [String(b.line), ph])).rows[0].n : 0; }
-  res.json({ count: P.list.length, dup: P.dup, bad: P.bad, stop: P.stop, open, sample: P.list.slice(0, 6).map(r => ({ name: r.name, phone: r.phone })), cost: bulkCost(P.list.length, b.category, b.mode || 'template') });
+  res.json({ count: P.list.length, dup: P.dup, bad: P.bad, stop: P.stop, open, sample: P.list.slice(0, 6).map(r => ({ name: r.name, phone: r.phone })), free: (await waQuota()).bulk });
 }));
 app.post('/api/wa/bulk/test', waNeed, wrap(async (req, res) => {   // send the campaign to one number first (e.g. your own) to see how it looks
   if (!bulkCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
   const b = req.body || {}, o = await bulkBody(req, b); if (o.error) return res.status(400).json(o);
   const ph = waDigits(b.phone || ''); if (ph.length < 11) return res.status(400).json({ error: 'Give a phone number for the test' });
+  if (o.mode === 'template') { const lim = await waTplLimit(); if (lim) return res.status(400).json({ error: lim }); }
   try {
     const media = o.image ? await waUpload(o.n, o.image.buf, o.image.mime, 'photo.jpg') : null;
     const x = await bulkSendOne({ line: o.n.key, mode: o.mode, template: o.template, lang: o.lang, category: o.category, params: o.params, body: o.body, media_id: media, image: o.image && o.image.buf, image_mime: o.image && o.image.mime, name: 'Test', created_by: req.user.id, created_by_name: req.user.name }, o.n, { phone: ph, name: req.user.name, company: '' });
@@ -4228,6 +4351,8 @@ app.post('/api/wa/bulk', waNeed, wrap(async (req, res) => {
   const b = req.body || {}, o = await bulkBody(req, b); if (o.error) return res.status(400).json(o);
   const P = await bulkPeople(req, b.audience); if (!P.list.length) return res.status(400).json({ error: 'Nobody to send to — choose people with a phone number' });
   if (P.list.length > 5000) return res.status(400).json({ error: 'Max 5000 people in one campaign' });
+  const Q = (await waQuota()).bulk;
+  if (!Q.unlimited && P.list.length > Q.left) return res.status(400).json({ error: Q.left ? `Only ${Q.left.toLocaleString('en-IN')} of this month’s ${Q.free.toLocaleString('en-IN')} free bulk messages are left — choose fewer people (${P.list.length} selected)` : `This month’s ${Q.free.toLocaleString('en-IN')} free bulk messages are used up — they start again on ${waResets((await waQuota()).resets)}`, quota: Q });
   const when = b.schedule && !isNaN(new Date(b.schedule)) && new Date(b.schedule) > new Date() ? new Date(b.schedule) : null;
   const name = String(b.name || '').trim().slice(0, 80) || (o.template || 'Message') + ' · ' + new Date().toLocaleDateString('en-IN', { timeZone: TZ, day: 'numeric', month: 'short' });
   const cp = (await q(`INSERT INTO wa_campaigns(name,line,mode,template,lang,category,params,body,image,image_mime,audience,status,total,brand_id,created_by,created_by_name,scheduled_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
@@ -4237,7 +4362,7 @@ app.post('/api/wa/bulk', waNeed, wrap(async (req, res) => {
     await q(`INSERT INTO wa_campaign_rcpt(campaign_id,phone,name,lead_id,customer_id) SELECT $1, x.phone, x.name, x.lead_id, x.customer_id FROM json_to_recordset($2::json) AS x(phone text, name text, lead_id int, customer_id int) ON CONFLICT DO NOTHING`, [cp.id, JSON.stringify(ch)]);
   }
   if (when) await q(`UPDATE wa_campaigns SET status='Sending' WHERE id=$1`, [cp.id]);   // the sender waits until scheduled_at
-  res.json({ ok: true, id: cp.id, total: P.list.length, scheduled: !!when, skipped: { dup: P.dup, bad: P.bad, stop: P.stop }, cost: bulkCost(P.list.length, o.category, o.mode) });
+  res.json({ ok: true, id: cp.id, total: P.list.length, scheduled: !!when, skipped: { dup: P.dup, bad: P.bad, stop: P.stop } });
 }));
 app.get('/api/wa/bulk', waNeed, wrap(async (req, res) => {
   if (!bulkCan(req.user)) return res.status(403).json({ error: 'Not allowed' });
@@ -4246,7 +4371,7 @@ app.get('/api/wa/bulk', waNeed, wrap(async (req, res) => {
   const c = await waCfg(); rows.forEach(r => { const n = c.by[r.line]; r.line_label = n ? n.label : r.line; });
   const m0 = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 7), M = rows.filter(r => String(new Date(r.created_at).toISOString()).slice(0, 7) === m0);
   const S = k => rows.reduce((t, r) => t + (r[k] || 0), 0);
-  res.set('Cache-Control', 'no-store').json({ items: rows, totals: { campaigns: rows.length, month: M.length, sent: S('sent'), delivered: S('delivered'), read: S('read'), replied: S('replied'), failed: S('failed'), cost: Math.round(rows.reduce((t, r) => t + r.cost, 0) * 100) / 100 }, optout: (await q('SELECT COUNT(*)::int n FROM wa_optout')).rows[0].n });
+  res.set('Cache-Control', 'no-store').json({ items: rows, totals: { campaigns: rows.length, month: M.length, sent: S('sent'), delivered: S('delivered'), read: S('read'), replied: S('replied'), failed: S('failed') }, free: await waQuota(), optout: (await q('SELECT COUNT(*)::int n FROM wa_optout')).rows[0].n });
 }));
 const cpLoad = async (req, res) => { const c = (await q(`SELECT c.*, ${CP_STATS} FROM wa_campaigns c WHERE c.id=$1`, [+req.params.id])).rows[0];
   if (!c) { res.status(404).json({ error: 'Not found' }); return null; } const n = (await waCfg()).by[c.line]; if (!bulkCan(req.user) || !waSees(req.user, n)) { res.status(403).json({ error: 'Not allowed' }); return null; } c.line_label = n ? n.label : c.line; return c; };
@@ -4264,21 +4389,19 @@ app.post('/api/wa/bulk/:id/:act', waNeed, wrap(async (req, res) => {
   if (a === 'pause' && ['Sending', 'Scheduled'].includes(c.status)) await q(`UPDATE wa_campaigns SET status='Paused' WHERE id=$1`, [c.id]);
   else if (a === 'resume' && c.status === 'Paused') await q(`UPDATE wa_campaigns SET status='Sending' WHERE id=$1`, [c.id]);
   else if (a === 'cancel' && ['Sending', 'Paused', 'Scheduled'].includes(c.status)) { await q(`UPDATE wa_campaign_rcpt SET status='skipped', error='Campaign stopped' WHERE campaign_id=$1 AND status='queued'`, [c.id]); await q(`UPDATE wa_campaigns SET status='Stopped', finished_at=now() WHERE id=$1`, [c.id]); }
-  else if (a === 'retry') { const n = (await q(`UPDATE wa_campaign_rcpt SET status='queued', error=NULL WHERE campaign_id=$1 AND status='failed'`, [c.id])).rowCount; if (n) await q(`UPDATE wa_campaigns SET status='Sending', finished_at=NULL WHERE id=$1`, [c.id]); }
+  else if (a === 'retry') { const Q = (await waQuota()).bulk; if (!Q.unlimited && c.failed > Q.left) return res.status(400).json({ error: `Only ${Q.left} free bulk messages are left this month` });
+    const n = (await q(`UPDATE wa_campaign_rcpt SET status='queued', error=NULL WHERE campaign_id=$1 AND status='failed'`, [c.id])).rowCount; if (n) await q(`UPDATE wa_campaigns SET status='Sending', finished_at=NULL WHERE id=$1`, [c.id]); }
   else return res.status(400).json({ error: 'This campaign is ' + c.status.toLowerCase() });
   res.json({ ok: true });
 }));
-app.get('/api/wa/usage', waNeed, wrap(async (req, res) => {
-  const m = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : (await todayIST()).slice(0, 7), mine = await waMine(req.user);
-  const rows = (await q(`SELECT t.line, COALESCE(m.category,'service') cat, COUNT(*)::int n FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id
-    WHERE m.dir='out' AND m.status<>'failed' AND to_char(m.created_at AT TIME ZONE '${TZ}','YYYY-MM')=$1 GROUP BY 1,2`, [m])).rows;
-  const inN = (await q(`SELECT t.line, COUNT(*)::int n FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id WHERE m.dir='in' AND to_char(m.created_at AT TIME ZONE '${TZ}','YYYY-MM')=$1 GROUP BY 1`, [m])).rows;
-  const out = mine.map(n => {
-    const l = n.key, g = k => (rows.find(r => r.line === l && r.cat === k) || {}).n || 0, svc = g('service') + g('free_customer_service'), mk = g('marketing'), ut = g('utility'), au = g('authentication');
-    const cost = Math.max(0, svc - WA_RATES.free) * WA_RATES.service + mk * WA_RATES.marketing + ut * WA_RATES.utility + au * WA_RATES.authentication;
-    return { line: l, label: n.label, purpose: n.purpose, received: (inN.find(r => r.line === l) || {}).n || 0, replies: svc, free_left: Math.max(0, WA_RATES.free - svc), marketing: mk, utility: ut + au, cost: Math.round(cost * 100) / 100, with_gst: Math.round(cost * (1 + WA_RATES.gst) * 100) / 100 };
-  });
-  res.json({ month: m, rates: WA_RATES, lines: out, total: Math.round(out.reduce((t, x) => t + x.with_gst, 0) * 100) / 100 });
+app.get('/api/wa/usage', waNeed, wrap(async (req, res) => {   // this month: messages per number + the free allowance left (no amounts)
+  const m = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : (await todayIST()).slice(0, 7), mine = (await waMine(req.user)).filter(waUsable);
+  const rows = (await q(`SELECT t.line, COUNT(*) FILTER (WHERE m.dir='in')::int received, COUNT(*) FILTER (WHERE m.dir='out' AND m.type<>'template')::int replies,
+    COUNT(*) FILTER (WHERE m.dir='out' AND m.type='template' AND NOT EXISTS (SELECT 1 FROM wa_campaign_rcpt r WHERE r.msg_id=m.id))::int templates,
+    COUNT(*) FILTER (WHERE m.dir='out' AND EXISTS (SELECT 1 FROM wa_campaign_rcpt r WHERE r.msg_id=m.id))::int bulk FROM wa_messages m JOIN wa_threads t ON t.id=m.thread_id
+    WHERE m.dir IN ('in','out') AND COALESCE(m.status,'')<>'failed' AND to_char(m.created_at AT TIME ZONE '${TZ}','YYYY-MM')=$1 GROUP BY 1`, [m])).rows;
+  const lines = mine.map(n => { const r = rows.find(x => x.line === n.key) || {}; return { line: n.key, label: n.label, purpose: n.purpose, received: r.received || 0, replies: r.replies || 0, templates: r.templates || 0, bulk: r.bulk || 0 }; });
+  res.json({ month: m, lines, free: await waQuota() });
 }));
 // ---------- setup (Super Admin) ----------
 const mask = v => v ? '••••' + String(v).slice(-4) : '';
@@ -4443,6 +4566,71 @@ async function waAuto(n, t, inWaId) {
   };
   if (!open && cfg.away && (!t.away_at || now - new Date(t.away_at) > 6 * 36e5)) return send(cfg.away, 'away_at');
   if (cfg.welcome && quiet && (!t.welcome_at || now - new Date(t.welcome_at) > 24 * 36e5)) return send(cfg.welcome, 'welcome_at');
+}
+// ---------- 📋 Service Report on WhatsApp: engineer sends it right after the bill is made ----------
+async function svcRepCtx(req, res) {   // → { s, n, t, link } or answers the error
+  await matInit();
+  const s = await mine(req, res); if (!s) return null;
+  const sv = (await q('SELECT bill_no, bill_state, rep_token, rep_wait_thread, rep_sent_at FROM services WHERE id=$1', [s.id])).rows[0];
+  if (!sv.bill_no || !sv.rep_token) { res.status(400).json({ error: 'Make the bill first' }); return null; }
+  if (!s.phone) { res.status(400).json({ error: 'The customer has no phone number' }); return null; }
+  await initWA().catch(() => {});
+  const C = await waCfg(), ok = C.numbers.filter(n => n.enabled && waReady(n) && (!n.brand_id || !s.brand_id || n.brand_id === s.brand_id));
+  const n = ok.find(x => x.purpose === 'service' && x.brand_id === s.brand_id) || ok.find(x => x.purpose === 'service') || ok.find(x => x.brand_id === s.brand_id) || ok[0];
+  if (!n) { res.status(400).json({ error: 'WhatsApp is not connected for this brand — ask the Super Admin (WhatsApp setup)' }); return null; }
+  const t = await waThread(n.key, s.phone, s.customer);
+  const base = String(process.env.PUBLIC_URL || `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+  return { s, sv, n, t, base, link: `${base}/sr/${sv.rep_token}` };
+}
+const svcRepText = (s, link) => `Hello ${s.customer || ''}, thank you for choosing ${s.brand || 'us'}. Your service report for ticket #${s.ticket_no} is ready:\n${link}`;
+async function svcRepSendText(n, t, text, by) {
+  const r = await graph(`/${n.phone_id}/messages`, { method: 'POST', token: n.token, json: { messaging_product: 'whatsapp', recipient_type: 'individual', to: t.wa_phone, type: 'text', text: { body: text, preview_url: true } } });
+  const wid = r.messages && r.messages[0] && r.messages[0].id;
+  await q(`INSERT INTO wa_messages(thread_id,dir,wa_id,type,body,status,category,sent_by,sent_by_name) VALUES($1,'out',$2,'text',$3,'sent','service',$4,$5)`, [t.id, wid || null, text, by ? by.id : null, by ? by.name : 'Service report']);
+  await q('UPDATE wa_threads SET last_at=now() WHERE id=$1', [t.id]);
+}
+app.get('/api/services/:id/wa-report', wrap(async (req, res) => {
+  const x = await svcRepCtx(req, res); if (!x) return;
+  let templates = [], terr = null;
+  if (x.n.waba_id) { try { templates = (await waBrandTpl(await waTplOf(x.n.waba_id, x.n.token), x.n)).filter(i => i.status === 'APPROVED' && !i.media_header); } catch (e) { terr = e.message; } }
+  res.set('Cache-Control', 'no-store').json({ number: x.n.label, phone: '+' + x.t.wa_phone, open: waOpen(x.t), link: x.link, text: svcRepText(x.s, x.link),
+    waiting: x.sv.rep_wait_thread === x.t.id && !x.sv.rep_sent_at, sent_at: x.sv.rep_sent_at, templates, templates_error: terr, customer: x.s.customer, ticket: x.s.ticket_no, brand: x.s.brand });
+}));
+app.post('/api/services/:id/wa-report', wrap(async (req, res) => {
+  const x = await svcRepCtx(req, res); if (!x) return;
+  const b = req.body || {}, { s, n, t } = x;
+  try {
+    if (waOpen(t) && !b.template) {   // customer wrote in the last 24 hours → the report link goes at once
+      await svcRepSendText(n, t, svcRepText(s, x.link), req.user);
+      await q('UPDATE services SET rep_sent_at=now(), rep_wait_thread=NULL WHERE id=$1', [s.id]);
+      await log(s.id, req.user.name, `🟢 Service report sent on WhatsApp to +${t.wa_phone}`);
+      return res.json({ ok: true, sent: 'report' });
+    }
+    // first message / chat older than 24 hours: WhatsApp allows only an approved template — the report goes when the customer replies
+    const tp = b.template; if (!tp || !tp.name) return res.status(400).json({ error: 'Choose an approved template — WhatsApp needs one for the first message', need_template: true });
+    const params = Array.isArray(tp.params) ? tp.params.map(v => String(v || '').slice(0, 900)) : [];
+    if (params.some(v => !v.trim())) return res.status(400).json({ error: 'Fill in every blank in the template' });
+    const lim = await waTplLimit(); if (lim) return res.status(400).json({ error: lim });
+    const r = await graph(`/${n.phone_id}/messages`, { method: 'POST', token: n.token, json: { messaging_product: 'whatsapp', recipient_type: 'individual', to: t.wa_phone,
+      type: 'template', template: { name: tp.name, language: { code: tp.lang || 'en' }, ...(params.length ? { components: [{ type: 'body', parameters: params.map(v => ({ type: 'text', text: v })) }] } : {}) } } });
+    const wid = r.messages && r.messages[0] && r.messages[0].id;
+    await q(`INSERT INTO wa_messages(thread_id,dir,wa_id,type,body,status,category,template,sent_by,sent_by_name) VALUES($1,'out',$2,'template',$3,'sent',$4,$5,$6,$7)`,
+      [t.id, wid || null, String(tp.preview || tp.name).slice(0, 2000), String(tp.category || '').toLowerCase() || null, tp.name, req.user.id, req.user.name]);
+    await q('UPDATE wa_threads SET last_at=now() WHERE id=$1', [t.id]);
+    await q('UPDATE services SET rep_wait_thread=$2, rep_base=$3, rep_sent_at=NULL WHERE id=$1', [s.id, t.id, x.base]);
+    await log(s.id, req.user.name, `🟢 WhatsApp template "${tp.name}" sent to +${t.wa_phone} — the service report goes when the customer replies`);
+    res.json({ ok: true, sent: 'template' });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+}));
+async function svcRepAuto(n, t) {   // the customer replied to the template → send the report link(s) waiting on this chat
+  await matInit();
+  const L = (await q(`${SELECT} WHERE s.rep_wait_thread=$1 AND s.rep_sent_at IS NULL`, [t.id])).rows;
+  for (const s of L) {
+    const sv = (await q('SELECT rep_token, rep_base FROM services WHERE id=$1', [s.id])).rows[0];
+    await svcRepSendText(n, t, svcRepText(s, `${sv.rep_base}/sr/${sv.rep_token}`), null);
+    await q('UPDATE services SET rep_sent_at=now(), rep_wait_thread=NULL WHERE id=$1', [s.id]);
+    await log(s.id, 'WhatsApp', `🟢 Customer replied — service report sent to +${t.wa_phone}`);
+  }
 }
 // reports: received / sent, first-reply time, by staff, per day
 app.get('/api/wa/report', waNeed, wrap(async (req, res) => {

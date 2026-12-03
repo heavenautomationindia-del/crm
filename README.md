@@ -567,6 +567,31 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 69 — Service Report: one GST switch, discount approval, send on WhatsApp
+
+- **Engineer types only the price per unit** (without GST) for each product used, and the **service charge**. No more "price includes GST?" question per product.
+- **One GST switch for the whole bill:** ✅ Yes = GST on every product (its own %) and on the service charge (18%) · 🚫 No = no GST anywhere on the report.
+- **Live totals while typing:** products total, service charge, GST, total, received and balance.
+- **Customer paid less? Admin approves the discount.** If cash/bank received is less than the total, the engineer taps **🙏 Ask admin to approve ₹… discount** (with a reason). Admin / Super Admin get a 🔔 notification and approve (the amount can be changed) or reject in the ticket. The bill can only be made after approval; if the amounts change afterwards, approval is needed again. The report shows "Discount (approved by …)".
+- **Report title "SERVICE REPORT"** (default document type; Bill of Material / Supply / Quotation still available). Shows Products total, Service charge, Taxable value / CGST / SGST (only with GST), Discount, Total, Received and Balance.
+- **🟢 WhatsApp right after the bill:** the engineer sends the report from the CRM's WhatsApp number (Cloud API):
+  - customer messaged in the last 24 hours → the report link goes at once;
+  - first time / older chat → pick an approved template (blanks pre-filled with name and ticket no.) — **when the customer replies, the report link is sent automatically**;
+  - "Send from my phone instead" and "Copy link" are always there.
+- The report link (`/sr/…`) opens without login and cannot be guessed. The 🟢 WhatsApp button also shows next to the signed report in the job and ticket views.
+- Tip: make a Utility template such as *"Hello {{1}}, the service for your ticket {{2}} is complete. Reply YES to get your service report."*
+
+## Version 68 — WhatsApp & Bulk made simple, free 1,000 a month
+
+- **Only working numbers show.** The empty "Sales" / "Service" numbers made by older versions (no Phone number ID, no chats) are removed. The WhatsApp side list, ＋ Chat and "Send from which number?" only offer numbers that are switched on and connected. Super Admin sees one small "finish setup" line if a number is missing its ID or token.
+- **No ₹ amounts anywhere.** Instead: **Free every month — 1,000 template messages and 1,000 bulk messages**, with a "free left" bar on the Bulk page, in the WhatsApp side panel and in the monthly view. When the free messages are used up, sending stops with a clear message and starts again on the 1st. Change with `WA_FREE_TEMPLATES` / `WA_FREE_BULK` in Render → Environment (0 = no limit).
+- **Bulk WhatsApp is one simple screen:** 1 Who gets it → 2 Message → 3 Send, live preview, "Send to 25 people" button showing how much of the free 1,000 it uses. Test send is one tap.
+- **Template approval from the campaign:** templates waiting for Meta show "⏳ Waiting for Meta's approval" (with ↻ Check now) and rejected ones show Meta's reason. **＋ Make a new template** right inside the campaign — Admins can make templates too (not only Super Admin). The approval is checked automatically every few minutes; a 🔔 notification comes when Meta approves.
+
+## Version 67 — small WhatsApp fix
+
+- After sending the first message of the day in a chat, the date label ("Today") showed twice — fixed.
+
 ## Version 66 — WhatsApp: staff see their own chats, voice messages fixed
 
 - **Which chats staff see** (WhatsApp → ⚙ Setup → Team inbox): **⭐ Their own chats + new unassigned ones** (new default, best for business) · Only chats assigned to them · All chats of their branch number. Super Admin and Admins always see all. Applies to the list, unread numbers, phone alerts and opening a chat by link.
