@@ -567,6 +567,16 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 70 — Real Meta usage, photo + button templates
+
+- **🟦 Meta usage (real)** — WhatsApp → the "📊 This month" button (Admin / Super Admin). Read straight from Meta (WhatsApp Business Account → pricing analytics) for this month: charged and free messages by category (marketing, utility, authentication, service) for each number, and Meta's approximate cost. ↻ Refresh asks Meta again (otherwise cached 15 minutes). Meta can take a few hours to update; the invoice is in Meta Business Settings → Billing & payments. The access token needs the `whatsapp_business_management` permission.
+- The CRM's own counter is now called **"CRM monthly limit"** (e.g. "templates 5 / 1,000") — not "free". Meta bills separately.
+- **Templates with a photo and buttons** (WhatsApp → Templates → ➕ New template):
+  - **Top of the message:** None · 🔤 Heading · 🖼 Photo (JPG / PNG up to 5 MB). The photo is uploaded to Meta for approval and kept in the CRM, so chats, the Service Report send and Bulk use it automatically (in Bulk you can still choose a different photo).
+  - **Buttons (up to 3):** 💬 Quick reply (e.g. "Yes, interested"), 🔗 Website link (up to 2), 📞 Call phone (1). Button text up to 25 letters.
+  - Live preview shows the photo and the buttons as on the phone.
+- If Meta cannot find the app for the photo upload, set `WA_APP_ID` (Meta app ID) in Render → Environment.
+
 ## Version 69 — Service Report: one GST switch, discount approval, send on WhatsApp
 
 - **Engineer types only the price per unit** (without GST) for each product used, and the **service charge**. No more "price includes GST?" question per product.

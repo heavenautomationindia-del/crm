@@ -3694,7 +3694,7 @@ async function waQuota() {   // this month (India time): template messages sent 
 const waResets = d => new Date(d + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 async function waTplLimit() {   // → error text when this month's free template messages are used up
   const Q = await waQuota(); if (Q.template.unlimited || Q.template.left > 0) return null;
-  return `This month’s ${Q.template.free.toLocaleString('en-IN')} free template messages are used up — they start again on ${waResets(Q.resets)}`;
+  return `This month’s limit of ${Q.template.free.toLocaleString('en-IN')} template messages is reached — sending starts again on ${waResets(Q.resets)} (Super Admin can change WA_FREE_TEMPLATES)`;
 }
 async function waDb() { try { return JSON.parse(((await q(`SELECT v FROM settings WHERE k='wa_cfg'`)).rows[0] || {}).v || '{}'); } catch (e) { return {}; } }
 async function waCfg(fresh) {
@@ -4071,7 +4071,8 @@ app.post('/api/wa/threads/:id/send', waNeed, wrap(async (req, res) => {
       if (!tp.name) return res.status(400).json({ error: 'Choose a template' });
       if (params.some(x => !x.trim())) return res.status(400).json({ error: 'Fill in every blank in the template' });
       const lim = await waTplLimit(); if (lim) return res.status(400).json({ error: lim });
-      payload = { type: 'template', template: { name: tp.name, language: { code: tp.lang || 'en' }, ...(params.length ? { components: [{ type: 'body', parameters: params.map(x => ({ type: 'text', text: x })) }] } : {}) } };
+      const hd = await tplHeader(n, tp.name), comps = [...(hd ? [hd] : []), ...(params.length ? [{ type: 'body', parameters: params.map(x => ({ type: 'text', text: x })) }] : [])];
+      payload = { type: 'template', template: { name: tp.name, language: { code: tp.lang || 'en' }, ...(comps.length ? { components: comps } : {}) } };
       row = { ...row, type: 'template', template: tp.name, body: String(tp.preview || tp.name).slice(0, 2000), category: String(tp.category || '').toLowerCase() || null };
     } else {
       if (!waOpen(t)) return res.status(400).json({ error: 'More than 24 hours since the customer’s last message — send a template instead', need_template: true });
@@ -4125,10 +4126,43 @@ const waTplOf = async (waba, token, fresh) => {
   const r = await graph(`/${waba}/message_templates?fields=name,language,status,category,components,rejected_reason&limit=200`, { token });
   const items = (r.data || []).map(x => {
     const body = (x.components || []).find(k2 => k2.type === 'BODY') || {}, head = (x.components || []).find(k2 => k2.type === 'HEADER') || {};
-    return { name: x.name, lang: x.language, status: x.status, reason: x.rejected_reason && x.rejected_reason !== 'NONE' ? x.rejected_reason : null, category: x.category, text: body.text || '', header: head.format === 'TEXT' ? head.text : head.format ? '[' + head.format.toLowerCase() + ']' : '', params: ((body.text || '').match(/\{\{\d+\}\}/g) || []).length, media_header: !!(head.format && head.format !== 'TEXT') };
+    const bt = ((x.components || []).find(k2 => k2.type === 'BUTTONS') || {}).buttons || [];
+    return { name: x.name, lang: x.language, status: x.status, reason: x.rejected_reason && x.rejected_reason !== 'NONE' ? x.rejected_reason : null, category: x.category, text: body.text || '', header: head.format === 'TEXT' ? head.text : head.format ? '[' + head.format.toLowerCase() + ']' : '', params: ((body.text || '').match(/\{\{\d+\}\}/g) || []).length, media_header: !!(head.format && head.format !== 'TEXT'),
+      buttons: bt.map(b => ({ type: b.type, text: b.text, url: b.url || null, phone: b.phone_number || null })) };
   });
+  await tplImgInit(); const imgs = new Set((await q('SELECT name FROM wa_tpl_media WHERE waba=$1', [waba])).rows.map(r => r.name));
+  items.forEach(t => { t.img = t.media_header && imgs.has(t.name); if (t.img) t.img_url = `/api/wa/tpl-img/${encodeURIComponent(waba)}/${encodeURIComponent(t.name)}`; });
   WA_TPL[k] = { at: Date.now(), items }; return items;
 };
+// ---------- template header photo: uploaded to Meta when the template is made, kept here so chats / reports / bulk can send it ----------
+let TPLIMG_READY = new Set();
+async function tplImgInit() { if (TPLIMG_READY.has(coId())) return; await q(`CREATE TABLE IF NOT EXISTS wa_tpl_media (waba TEXT NOT NULL, name TEXT NOT NULL, mime TEXT, data BYTEA, created_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(waba, name))`); TPLIMG_READY.add(coId()); }
+async function tplImg(waba, name) { await tplImgInit(); return (await q('SELECT mime, data FROM wa_tpl_media WHERE waba=$1 AND name=$2', [waba, name])).rows[0] || null; }
+const TPL_MID = {};   // phone_id|template → { id, at } (Meta keeps uploaded media 30 days)
+async function tplHeader(n, name) {   // → header component with the template's photo, or null
+  const im = await tplImg(n.waba_id, name); if (!im) return null;
+  const k = n.phone_id + '|' + name, c = TPL_MID[k];
+  let id = c && Date.now() - c.at < 20 * 864e5 ? c.id : null;
+  if (!id) { id = await waUpload(n, im.data, im.mime, name + (im.mime === 'image/png' ? '.png' : '.jpg')); TPL_MID[k] = { id, at: Date.now() }; }
+  return { type: 'header', parameters: [{ type: 'image', image: { id } }] };
+}
+async function metaAppId(token) {   // the Meta app of the access token (WA_APP_ID overrides)
+  if (process.env.WA_APP_ID) return process.env.WA_APP_ID;
+  const db = await waDb(); if (db.app_id) return db.app_id;
+  const r = await graph('/app?fields=id', { token }); return r.id;
+}
+async function metaUploadHandle(token, buf, mime) {   // Resumable Upload API → handle for the template example
+  const c = await waCfg(), app = await metaAppId(token);
+  const r1 = await fetch(`${c.graph}/${app}/uploads?file_length=${buf.length}&file_type=${encodeURIComponent(mime)}`, { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
+  const j1 = await r1.json().catch(() => ({})); if (!r1.ok || !j1.id) throw new Error('Photo upload to Meta failed: ' + ((j1.error && j1.error.message) || r1.status));
+  const r2 = await fetch(`${c.graph}/${j1.id}`, { method: 'POST', headers: { Authorization: 'OAuth ' + token, file_offset: '0' }, body: buf });
+  const j2 = await r2.json().catch(() => ({})); if (!r2.ok || !j2.h) throw new Error('Photo upload to Meta failed: ' + ((j2.error && j2.error.message) || r2.status));
+  return j2.h;
+}
+app.get('/api/wa/tpl-img/:waba/:name', waNeed, wrap(async (req, res) => {
+  const im = await tplImg(req.params.waba, req.params.name); if (!im) return res.status(404).end();
+  res.set({ 'Content-Type': im.mime, 'Cache-Control': 'private, max-age=86400' }).send(im.data);
+}));
 // templates named after another brand (e.g. gmedia_… on a Heaven number) are hidden
 const waBrandTpl = async (items, n) => {
   if (!n || !n.brand_id) return items;
@@ -4165,13 +4199,34 @@ app.post('/api/wa/templates', waNeed, wrap(async (req, res) => {
   if (/\{\{\d+\}\}\s*\{\{\d+\}\}/.test(body)) return res.status(400).json({ error: 'Put a word between two blanks' });
   const ex = (Array.isArray(b.examples) ? b.examples : []).map(x => String(x || '').trim().slice(0, 200));
   if (vars.length && (ex.length < vars.length || ex.slice(0, vars.length).some(x => !x))) return res.status(400).json({ error: 'Give an example for every blank — Meta needs it to approve' });
+  // buttons: quick reply (customer taps a ready answer), website link, call phone — at most 3 shown
+  const BT = [];
+  for (const x of (Array.isArray(b.buttons) ? b.buttons : []).slice(0, 10)) {
+    const text = String(x.text || '').trim(); if (!text) continue;
+    if (text.length > 25) return res.status(400).json({ error: `Button text “${text}” is too long (max 25 letters)` });
+    if (x.type === 'URL') { const url = String(x.url || '').trim(); if (!/^https?:\/\/[^\s]+\.[^\s]+$/.test(url)) return res.status(400).json({ error: `Button “${text}”: enter a full website link (https://…)` }); BT.push({ type: 'URL', text, url: url.slice(0, 2000) }); }
+    else if (x.type === 'PHONE_NUMBER') { let ph = String(x.phone || '').replace(/[^\d+]/g, ''); if (/^\d{10}$/.test(ph)) ph = '+91' + ph; if (!/^\+?\d{11,15}$/.test(ph)) return res.status(400).json({ error: `Button “${text}”: enter the phone number with country code` }); BT.push({ type: 'PHONE_NUMBER', text, phone_number: ph.startsWith('+') ? ph : '+' + ph }); }
+    else BT.push({ type: 'QUICK_REPLY', text });
+  }
+  if (BT.filter(x => x.type === 'URL').length > 2) return res.status(400).json({ error: 'At most 2 website buttons' });
+  if (BT.filter(x => x.type === 'PHONE_NUMBER').length > 1) return res.status(400).json({ error: 'Only 1 call button' });
+  let img = null;
+  if (b.header_type === 'IMAGE') {
+    const m = /^data:(image\/(?:jpeg|png));base64,([A-Za-z0-9+/=]+)$/.exec(String(b.header_image || '')); if (!m) return res.status(400).json({ error: 'Choose a JPG or PNG photo for the header' });
+    img = { mime: m[1], buf: Buffer.from(m[2], 'base64') }; if (img.buf.length > 5e6) return res.status(400).json({ error: 'Photo is too large (max 5 MB)' });
+  }
   const comps = [];
-  if (b.header) comps.push({ type: 'HEADER', format: 'TEXT', text: String(b.header).trim().slice(0, 60) });
+  try {
+    if (img) comps.push({ type: 'HEADER', format: 'IMAGE', example: { header_handle: [await metaUploadHandle(tg.token, img.buf, img.mime)] } });
+    else if (b.header) comps.push({ type: 'HEADER', format: 'TEXT', text: String(b.header).trim().slice(0, 60) });
+  } catch (e) { return res.status(400).json({ error: e.message }); }
   comps.push({ type: 'BODY', text: body, ...(vars.length ? { example: { body_text: [ex.slice(0, vars.length)] } } : {}) });
   if (b.footer) comps.push({ type: 'FOOTER', text: String(b.footer).trim().slice(0, 60) });
+  if (BT.length) comps.push({ type: 'BUTTONS', buttons: BT });
   try {
     const r = await graph(`/${tg.waba}/message_templates`, { method: 'POST', token: tg.token, json: { name, language: lang, category: cat, components: comps } });
     delete WA_TPL[tg.waba];
+    if (img) { await tplImgInit(); await q(`INSERT INTO wa_tpl_media(waba,name,mime,data) VALUES($1,$2,$3,$4) ON CONFLICT (waba,name) DO UPDATE SET mime=$3, data=$4, created_at=now()`, [tg.waba, name, img.mime, img.buf]); }
     await tplWatchAdd({ name, lang, id: r.id || null, waba: tg.waba, line: b.line || null, status: String(r.status || 'PENDING').toUpperCase(), by: req.user.id, at: new Date().toISOString() });
     if (String(r.status || '').toUpperCase() === 'APPROVED') await tplTold({ name, line: b.line, by: req.user.id }, 'APPROVED', null);
     res.json({ ok: true, id: r.id, status: r.status || 'PENDING', category: r.category || cat, waba: tg.waba });
@@ -4269,6 +4324,7 @@ async function bulkBody(req, b) {
     o.body = String(b.template.preview || o.template).slice(0, 2000);
   } else { o.body = String(b.text || '').trim().slice(0, 4096); if (!o.body && !b.image) return { error: 'Type the message' }; }
   if (b.image) { const m = /^data:(image\/(?:jpeg|png));base64,([A-Za-z0-9+/=]+)$/.exec(String(b.image)); if (!m) return { error: 'Photo must be JPG or PNG' }; const buf = Buffer.from(m[2], 'base64'); if (buf.length > 5e6) return { error: 'Photo is too large (max 5 MB)' }; o.image = { buf, mime: m[1] }; }
+  else if (mode === 'template') { const im = await tplImg(n.waba_id, o.template); if (im) o.image = { buf: im.data, mime: im.mime }; }
   return o;
 }
 async function bulkSendOne(cp, n, r) {   // → wa_messages id (throws with a clear reason)
@@ -4352,7 +4408,7 @@ app.post('/api/wa/bulk', waNeed, wrap(async (req, res) => {
   const P = await bulkPeople(req, b.audience); if (!P.list.length) return res.status(400).json({ error: 'Nobody to send to — choose people with a phone number' });
   if (P.list.length > 5000) return res.status(400).json({ error: 'Max 5000 people in one campaign' });
   const Q = (await waQuota()).bulk;
-  if (!Q.unlimited && P.list.length > Q.left) return res.status(400).json({ error: Q.left ? `Only ${Q.left.toLocaleString('en-IN')} of this month’s ${Q.free.toLocaleString('en-IN')} free bulk messages are left — choose fewer people (${P.list.length} selected)` : `This month’s ${Q.free.toLocaleString('en-IN')} free bulk messages are used up — they start again on ${waResets((await waQuota()).resets)}`, quota: Q });
+  if (!Q.unlimited && P.list.length > Q.left) return res.status(400).json({ error: Q.left ? `Only ${Q.left.toLocaleString('en-IN')} of this month’s limit of ${Q.free.toLocaleString('en-IN')} bulk messages are left — choose fewer people (${P.list.length} selected)` : `This month’s limit of ${Q.free.toLocaleString('en-IN')} bulk messages is reached — sending starts again on ${waResets((await waQuota()).resets)}`, quota: Q });
   const when = b.schedule && !isNaN(new Date(b.schedule)) && new Date(b.schedule) > new Date() ? new Date(b.schedule) : null;
   const name = String(b.name || '').trim().slice(0, 80) || (o.template || 'Message') + ' · ' + new Date().toLocaleDateString('en-IN', { timeZone: TZ, day: 'numeric', month: 'short' });
   const cp = (await q(`INSERT INTO wa_campaigns(name,line,mode,template,lang,category,params,body,image,image_mime,audience,status,total,brand_id,created_by,created_by_name,scheduled_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
@@ -4389,7 +4445,7 @@ app.post('/api/wa/bulk/:id/:act', waNeed, wrap(async (req, res) => {
   if (a === 'pause' && ['Sending', 'Scheduled'].includes(c.status)) await q(`UPDATE wa_campaigns SET status='Paused' WHERE id=$1`, [c.id]);
   else if (a === 'resume' && c.status === 'Paused') await q(`UPDATE wa_campaigns SET status='Sending' WHERE id=$1`, [c.id]);
   else if (a === 'cancel' && ['Sending', 'Paused', 'Scheduled'].includes(c.status)) { await q(`UPDATE wa_campaign_rcpt SET status='skipped', error='Campaign stopped' WHERE campaign_id=$1 AND status='queued'`, [c.id]); await q(`UPDATE wa_campaigns SET status='Stopped', finished_at=now() WHERE id=$1`, [c.id]); }
-  else if (a === 'retry') { const Q = (await waQuota()).bulk; if (!Q.unlimited && c.failed > Q.left) return res.status(400).json({ error: `Only ${Q.left} free bulk messages are left this month` });
+  else if (a === 'retry') { const Q = (await waQuota()).bulk; if (!Q.unlimited && c.failed > Q.left) return res.status(400).json({ error: `Only ${Q.left} bulk messages are left in this month’s limit` });
     const n = (await q(`UPDATE wa_campaign_rcpt SET status='queued', error=NULL WHERE campaign_id=$1 AND status='failed'`, [c.id])).rowCount; if (n) await q(`UPDATE wa_campaigns SET status='Sending', finished_at=NULL WHERE id=$1`, [c.id]); }
   else return res.status(400).json({ error: 'This campaign is ' + c.status.toLowerCase() });
   res.json({ ok: true });
@@ -4402,6 +4458,53 @@ app.get('/api/wa/usage', waNeed, wrap(async (req, res) => {   // this month: mes
     WHERE m.dir IN ('in','out') AND COALESCE(m.status,'')<>'failed' AND to_char(m.created_at AT TIME ZONE '${TZ}','YYYY-MM')=$1 GROUP BY 1`, [m])).rows;
   const lines = mine.map(n => { const r = rows.find(x => x.line === n.key) || {}; return { line: n.key, label: n.label, purpose: n.purpose, received: r.received || 0, replies: r.replies || 0, templates: r.templates || 0, bulk: r.bulk || 0 }; });
   res.json({ month: m, lines, free: await waQuota() });
+}));
+// real usage from Meta (WhatsApp Business Account → pricing_analytics): delivered messages by category, charged vs free, Meta's cost
+const META_USE = {};   // cache 15 minutes per account + month
+const metaPts = j => { const d = (j && j.data) || []; return (Array.isArray(d) ? d : [d]).flatMap(x => x.data_points || (x.volume !== undefined ? [x] : [])); };
+async function metaUsage(waba, token, m) {
+  const k = waba + m, c = META_USE[k]; if (c && Date.now() - c.at < 900000) return c.v;
+  const [y, mo] = m.split('-').map(Number), IST = 19800;
+  const s = Date.UTC(y, mo - 1, 1) / 1000 - IST, e = Math.min(Math.floor(Date.now() / 1000), Date.UTC(mo === 12 ? y + 1 : y, mo === 12 ? 0 : mo, 1) / 1000 - IST);
+  const out = { waba, currency: null, source: null, phones: {}, error: null };
+  try { out.currency = (await graph(`/${waba}?fields=currency`, { token })).currency || null; } catch (x) {}
+  if (e <= s) { out.source = 'pricing'; return out; }
+  const dims = '.dimensions(["PRICING_CATEGORY","PRICING_TYPE","PHONE"])', base = `pricing_analytics.start(${s}).end(${e}).granularity(DAILY)${dims}`;
+  let pts = null, err = null;
+  for (const f of [base + '.metric_types(["COST","VOLUME"])', base]) {
+    try { pts = metaPts((await graph(`/${waba}?fields=${encodeURIComponent(f)}`, { token })).pricing_analytics); break; } catch (x) { err = x.message; }
+  }
+  if (pts) {
+    out.source = 'pricing';
+    for (const p of pts) {
+      const ph = String(p.phone_number || p.phone || 'all'), cat = String(p.pricing_category || 'OTHER').toUpperCase(), free = /FREE/i.test(String(p.pricing_type || ''));
+      const P = out.phones[ph] = out.phones[ph] || {}, C = P[cat] = P[cat] || { charged: 0, free: 0, cost: 0 };
+      C[free ? 'free' : 'charged'] += +p.volume || 0; C.cost += +p.cost || 0;
+    }
+  } else {   // older accounts: only sent / delivered counts
+    try {
+      const a = (await graph(`/${waba}?fields=${encodeURIComponent(`analytics.start(${s}).end(${e}).granularity(DAY)`)}`, { token })).analytics || {};
+      out.source = 'analytics';
+      for (const p of a.data_points || []) { const P = out.phones.all = out.phones.all || { ALL: { sent: 0, delivered: 0 } }; P.ALL.sent += +p.sent || 0; P.ALL.delivered += +p.delivered || 0; }
+    } catch (x) { out.error = err || x.message; }
+  }
+  if (!out.error) META_USE[k] = { at: Date.now(), v: out };
+  return out;
+}
+app.get('/api/wa/meta-usage', waNeed, wrap(async (req, res) => {
+  if (!waMgr(req.user)) return res.status(403).json({ error: 'Only the Super Admin / Admin can see Meta’s usage' });
+  const m = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : (await todayIST()).slice(0, 7);
+  if (req.query.fresh) Object.keys(META_USE).forEach(k => delete META_USE[k]);
+  const nums = (await waMine(req.user)).filter(waUsable), groups = {};
+  nums.forEach(n => { if (n.waba_id) (groups[n.waba_id] = groups[n.waba_id] || { token: n.token, nums: [] }).nums.push(n); });
+  const accounts = [];
+  for (const [waba, g] of Object.entries(groups)) {
+    const u = await metaUsage(waba, g.token, m), mine = g.nums.map(n => last10(n.number)).filter(Boolean);
+    const phones = Object.entries(u.phones).map(([ph, cats]) => { const n = g.nums.find(x => x.number && last10(x.number) === last10(ph)); return { phone: ph === 'all' ? null : ph, label: n ? n.label : null, cats }; })
+      .filter(p => isSuper(req.user) || !p.phone || mine.includes(last10(p.phone)));   // admins see only their brand's numbers
+    accounts.push({ waba: isSuper(req.user) ? waba : undefined, numbers: g.nums.map(n => n.label), currency: u.currency, source: u.source, error: u.error, phones });
+  }
+  res.set('Cache-Control', 'no-store').json({ month: m, accounts, missing_waba: nums.filter(n => !n.waba_id).map(n => n.label) });
 }));
 // ---------- setup (Super Admin) ----------
 const mask = v => v ? '••••' + String(v).slice(-4) : '';
@@ -4592,7 +4695,7 @@ async function svcRepSendText(n, t, text, by) {
 app.get('/api/services/:id/wa-report', wrap(async (req, res) => {
   const x = await svcRepCtx(req, res); if (!x) return;
   let templates = [], terr = null;
-  if (x.n.waba_id) { try { templates = (await waBrandTpl(await waTplOf(x.n.waba_id, x.n.token), x.n)).filter(i => i.status === 'APPROVED' && !i.media_header); } catch (e) { terr = e.message; } }
+  if (x.n.waba_id) { try { templates = (await waBrandTpl(await waTplOf(x.n.waba_id, x.n.token), x.n)).filter(i => i.status === 'APPROVED' && (!i.media_header || i.img)); } catch (e) { terr = e.message; } }
   res.set('Cache-Control', 'no-store').json({ number: x.n.label, phone: '+' + x.t.wa_phone, open: waOpen(x.t), link: x.link, text: svcRepText(x.s, x.link),
     waiting: x.sv.rep_wait_thread === x.t.id && !x.sv.rep_sent_at, sent_at: x.sv.rep_sent_at, templates, templates_error: terr, customer: x.s.customer, ticket: x.s.ticket_no, brand: x.s.brand });
 }));
@@ -4612,7 +4715,7 @@ app.post('/api/services/:id/wa-report', wrap(async (req, res) => {
     if (params.some(v => !v.trim())) return res.status(400).json({ error: 'Fill in every blank in the template' });
     const lim = await waTplLimit(); if (lim) return res.status(400).json({ error: lim });
     const r = await graph(`/${n.phone_id}/messages`, { method: 'POST', token: n.token, json: { messaging_product: 'whatsapp', recipient_type: 'individual', to: t.wa_phone,
-      type: 'template', template: { name: tp.name, language: { code: tp.lang || 'en' }, ...(params.length ? { components: [{ type: 'body', parameters: params.map(v => ({ type: 'text', text: v })) }] } : {}) } } });
+      type: 'template', template: { name: tp.name, language: { code: tp.lang || 'en' }, ...(await (async () => { const hd = await tplHeader(n, tp.name), c = [...(hd ? [hd] : []), ...(params.length ? [{ type: 'body', parameters: params.map(v => ({ type: 'text', text: v })) }] : [])]; return c.length ? { components: c } : {}; })()) } } });
     const wid = r.messages && r.messages[0] && r.messages[0].id;
     await q(`INSERT INTO wa_messages(thread_id,dir,wa_id,type,body,status,category,template,sent_by,sent_by_name) VALUES($1,'out',$2,'template',$3,'sent',$4,$5,$6,$7)`,
       [t.id, wid || null, String(tp.preview || tp.name).slice(0, 2000), String(tp.category || '').toLowerCase() || null, tp.name, req.user.id, req.user.name]);
