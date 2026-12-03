@@ -90,7 +90,7 @@ const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch
   res.status(500).json({ error: internal ? 'Something went wrong. Please try again.' : e.message }); });
 
 // ---------- master data ----------
-const REPORT_PHOTO_REQUIRED = true;   // technician must attach a report-book photo before 'Work done'
+const REPORT_PHOTO_REQUIRED = false;   // v73: optional   // technician must attach a report-book photo before 'Work done'
 const SERVICE_TYPES = ['Camera Issue', 'Automation Issue', 'Network / Wi-Fi Issue', 'Door Lock / Access Issue', 'Intercom Issue', 'Alarm / Sensor Issue', 'Power / Wiring Issue', 'Installation', 'Other'];
 const VISIT_TYPES = ['Onsite', 'Offsite'];
 const LEAD_STAGES = ['New Enquiry', 'Contacted', 'Site Visit', 'Quotation', 'Negotiation', 'Closed Won', 'Closed Lost'];
@@ -1015,7 +1015,7 @@ app.get('/api/dashboard', need('dashboard'), wrap(async (req, res) => {
     COALESCE(SUM(charges_applied-discount) FILTER (WHERE status<>'Cancelled'),0) billed FROM services s ${W}`);
   const paid = await one(`SELECT COALESCE(SUM(y.amount),0) paid FROM payments y JOIN services s ON s.id=y.service_id WHERE y.approval<>'Rejected'${A}`);
   const pm = await one(`SELECT COALESCE(SUM(y.amount),0) paid FROM payments y JOIN services s ON s.id=y.service_id WHERE y.approval<>'Rejected' AND y.paid_on>=date_trunc('month',now())${A}`);
-  const byType = (await q(`SELECT service_type name, COUNT(*)::int n FROM services s ${W} GROUP BY 1 ORDER BY n DESC`, p)).rows;
+  const byType = (await q(`SELECT trim(x.name) name, COUNT(*)::int n FROM services s CROSS JOIN LATERAL unnest(string_to_array(COALESCE(s.service_type,''), ', ')) x(name) ${W} GROUP BY 1 ORDER BY n DESC`, p)).rows;
   const load = (await q(`SELECT u.id, u.name, u.photo_v, COUNT(s.id)::int n, string_agg(DISTINCT b.name, ', ') brands FROM users u LEFT JOIN services s ON s.technician_id=u.id AND s.status IN ('Work Not Started','On-Process','Work Pending')${!req.user.brand_id && +req.query.brand ? ` AND s.brand_id=${+req.query.brand}` : ''} LEFT JOIN brands b ON b.id=s.brand_id WHERE u.role='Technician' AND u.active GROUP BY u.id ORDER BY n DESC, u.name`)).rows;
   const recent = (await q(`${SELECT} ${W} ORDER BY s.submitted_on DESC LIMIT 5`, p)).rows.map(s => shape(s, req.user));
   const tr = (await q(`WITH d AS (SELECT generate_series((now() AT TIME ZONE '${TZ}')::date-13, (now() AT TIME ZONE '${TZ}')::date, '1 day')::date AS dd)
@@ -1054,7 +1054,7 @@ app.get('/api/services/engineers', need('service_assign', 'service_create', 'ser
 app.get('/api/services/counts', wrap(async (req, res) => {
   const { type, tech, kind, brand, q: search } = req.query, p = [], w = []; scope(req.user, p, w);   // counts follow the same filters as the list
   const add = (c, v) => { p.push(v); w.push(c.replace('?', '$' + p.length)); };
-  if (type) add('s.service_type=?', type);
+  if (type) add(`?=ANY(string_to_array(s.service_type, ', '))`, type);
   if (kind) add(`COALESCE(s.kind,'Service')=?`, kind);
   if (brand && !req.user.brand_id && !isTech(req.user)) add('s.brand_id=?', +brand);
   if (tech && !isTech(req.user)) add('s.technician_id=?', tech);
@@ -1073,7 +1073,7 @@ app.get('/api/services', wrap(async (req, res) => {
   const add = (c, v) => { p.push(v); w.push(c.replace('?', '$' + p.length)); };
   if (status === 'UNASSIGNED') w.push(`s.technician_id IS NULL AND s.status NOT IN ('Resolved','Cancelled')`);
   else if (status && status !== 'ALL') add('s.status=?', status);
-  if (type) add('s.service_type=?', type);
+  if (type) add(`?=ANY(string_to_array(s.service_type, ', '))`, type);
   if (kind) add(`COALESCE(s.kind,'Service')=?`, kind);
   if (brand && !req.user.brand_id && !isTech(req.user)) add('s.brand_id=?', +brand);
   if (tech && !isTech(req.user)) add('s.technician_id=?', tech);
@@ -1956,7 +1956,7 @@ async function matAddOne(s, it, by) {
   const nm = String(it.name || name).trim().slice(0, 160); if (!nm) return 'Enter the material name';
   if (qty <= 0) return `Enter the quantity for ${nm}`;
   const r = (await q(`INSERT INTO svc_materials(service_id,product_id,name,unit,issued,rate,note,status,added_by,tax,price_incl) VALUES($1,$2,$3,$4,$5,$6,$7,'issued',$8,$9,$10) RETURNING id`, [s.id, pid, nm, unit, qty, rate, String(it.note || '').slice(0, 300) || null, by, tax, rate ? it.price_incl !== false : null])).rows[0];
-  if (pid) await blStockMove(pid, -qty, 'issue', null, `Given to engineer · ticket #${s.ticket_no}`, by);
+  if (pid) await blStockMove(pid, -qty, 'issue', null, `Given to engineer · ticket #${s.ticket_no}`, by, s.id);
   return { id: r.id, name: nm, qty };
 }
 app.post('/api/services/:id/materials', wrap(async (req, res) => {
@@ -1979,7 +1979,7 @@ app.patch('/api/services/:id/materials/:mid', wrap(async (req, res) => {
   if (['Resolved', 'Cancelled'].includes(s.status) || s.mat_state === 'returned') return res.status(400).json({ error: 'This ticket is closed' });
   const b = req.body || {};
   if (b.qty !== undefined) { const qn = MQ(b.qty); if (qn <= 0) return res.status(400).json({ error: 'Quantity must be more than 0' }); if (m.used != null && qn < +m.used) return res.status(400).json({ error: `The engineer already used ${+m.used}` });
-    const d = qn - +m.issued; if (d && m.product_id && m.status === 'issued') await blStockMove(m.product_id, -d, 'issue', null, `Changed for ticket #${s.ticket_no}`, req.user.name);
+    const d = qn - +m.issued; if (d && m.product_id && m.status === 'issued') await blStockMove(m.product_id, -d, 'issue', null, `Changed for ticket #${s.ticket_no}`, req.user.name, s.id);
     await q('UPDATE svc_materials SET issued=$2 WHERE id=$1', [m.id, qn]); }
   if (b.rate !== undefined) await q('UPDATE svc_materials SET rate=$2 WHERE id=$1', [m.id, money(b.rate)]);
   if (b.note !== undefined) await q('UPDATE svc_materials SET note=$2 WHERE id=$1', [m.id, String(b.note || '').slice(0, 300) || null]);
@@ -1990,7 +1990,7 @@ app.delete('/api/services/:id/materials/:mid', wrap(async (req, res) => {
   const s = await matLoad(req, res); if (!s) return;
   const m = (await q('SELECT * FROM svc_materials WHERE id=$1 AND service_id=$2', [+req.params.mid, s.id])).rows[0]; if (!m) return res.status(404).json({ error: 'Not found' });
   if (+m.used > 0) return res.status(400).json({ error: 'The engineer already used this material' });
-  if (m.product_id && m.status === 'issued' && +m.issued - +m.returned > 0) await blStockMove(m.product_id, +m.issued - +m.returned, 'return', null, `Removed from ticket #${s.ticket_no}`, req.user.name);
+  if (m.product_id && m.status === 'issued' && +m.issued - +m.returned > 0) await blStockMove(m.product_id, +m.issued - +m.returned, 'return', null, `Removed from ticket #${s.ticket_no}`, req.user.name, s.id);
   await q('DELETE FROM svc_materials WHERE id=$1', [m.id]);
   await log(s.id, req.user.name, `🧰 Removed ${m.name} from the work form`); res.json({ ok: true });
 }));
@@ -2020,7 +2020,7 @@ app.post('/api/services/:id/materials/:mid/approve', wrap(async (req, res) => {
   // bought on site → it comes into stock and goes out at once (no change); from the store → stock goes down
   const bought = !!b.bought;
   await q(`UPDATE svc_materials SET status='issued', product_id=$2, name=$3, unit=$4, issued=$5, rate=$6, added_by=$7 WHERE id=$1`, [m.id, pid, String(b.name || nm).slice(0, 160), unit, qty, rate, req.user.name]);
-  if (pid && !bought) await blStockMove(pid, -qty, 'issue', null, `Extra for ticket #${s.ticket_no}`, req.user.name);
+  if (pid && !bought) await blStockMove(pid, -qty, 'issue', null, `Extra for ticket #${s.ticket_no}`, req.user.name, s.id);
   await log(s.id, req.user.name, `🧰 Extra material added: ${b.name || nm} × ${qty}${bought ? ' (bought on site)' : ''}`);
   await notify([s.technician_id, s.helper_id], '🧰 Extra material added', `#${s.ticket_no}: ${b.name || nm} × ${qty} — it is in your work form now`, s.id);
   res.json({ ok: true });
@@ -2053,7 +2053,7 @@ app.post('/api/services/:id/materials/return', wrap(async (req, res) => {
   const parts = [];
   for (const x of m.unreturned) {
     const g = got[x.id] !== undefined ? Math.min(MQ(got[x.id]), x.qty) : x.qty, row = m.items.find(i => i.id === x.id);
-    if (g > 0) { await q('UPDATE svc_materials SET returned=returned+$2 WHERE id=$1', [x.id, g]); if (row.product_id) await blStockMove(row.product_id, g, 'return', null, `Returned from ticket #${s.ticket_no}`, req.user.name); }
+    if (g > 0) { await q('UPDATE svc_materials SET returned=returned+$2 WHERE id=$1', [x.id, g]); if (row.product_id) await blStockMove(row.product_id, g, 'return', null, `Returned from ticket #${s.ticket_no}`, req.user.name, s.id); }
     if (g < x.qty) await q('UPDATE svc_materials SET used=COALESCE(used,issued)+$2 WHERE id=$1', [x.id, MQ(x.qty - g)]);   // not returned = counted as used / lost
     parts.push(`${x.name} ${g}${g < x.qty ? ` (missing ${MQ(x.qty - g)})` : ''}`);
   }
@@ -2178,7 +2178,7 @@ table{width:100%;border-collapse:collapse;margin-top:18px}th,td{padding:9px 8px;
 .sig{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:22px}.sig div.s{border:1px dashed #ccc;border-radius:10px;padding:8px;text-align:center}.sig img{max-width:100%;height:90px;object-fit:contain}.sig b{display:block;font-size:13px;margin-top:4px}.nosig{height:90px;display:grid;place-items:center;color:#aaa}
 .left{margin-top:16px;border:1px solid #f0c36d;background:#fff8e6;border-radius:10px;padding:10px 14px;font-size:13.5px}.pay{margin-top:12px;font-weight:700}.btn{display:inline-block;margin:14px auto 0;background:#1d1d20;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;cursor:pointer}
 @media print{body{background:#fff}.pg{box-shadow:none;margin:0;border-radius:0}.np{display:none}}@media(max-width:560px){.two,.sig{grid-template-columns:1fr}.pg{padding:18px;margin:0;border-radius:0}th,td{padding:8px 4px;font-size:13px}}</style></head><body><div class="pg">
-<h2 class="ttl">${E(kind.toUpperCase())}${noGst ? '<small>Without GST</small>' : ''}</h2>
+<h2 class="ttl">${E(kind.toUpperCase())}<small>${noGst ? 'BILL OF SUPPLY · without GST' : 'TAX INVOICE · with GST'}</small></h2>
 <div class="hd">${br.logo ? `<img src="data:${br.logo_mime};base64,${br.logo.toString('base64')}" alt="">` : ''}<div><h1>${E(br.legal_name || s.brand || '')}</h1><div class="m">${E(br.address || '')}${br.phone ? ' · ' + E(br.phone) : ''}${br.gstin ? ' · GSTIN ' + E(br.gstin) : ''}</div></div></div>
 <div class="two"><div class="bx"><small>${E(kind)}</small><b>#${E(sv.bill_no || '—')}</b> · Ticket #${s.ticket_no}<div class="m">${when(sv.billed_at || sv.work_done_on || new Date())}</div><div class="m">Engineer: ${E(s.technician || '')}${s.helper ? ' + ' + E(s.helper) : ''}</div></div>
 <div class="bx"><small>Customer</small><b>${E(s.customer || '')}</b>${s.customer_company ? `<div>${E(s.customer_company)}</div>` : ''}<div class="m">${E(s.phone || '')}</div><div class="m">${E(s.address || '')}</div></div></div>
@@ -3889,8 +3889,8 @@ async function waIncoming(v) {
     }
     if (!n.enabled) continue;   // switched-off number: message kept, nobody disturbed
     const who = names[m.from] || t.name || '+' + waDigits(m.from), pv = waText({ type, body, fname }).slice(0, 120);
-    const vis = await waVis(); let tAssign = null; if (vis !== 'all') { await waInboxInit(); tAssign = ((await q('SELECT assigned_to FROM wa_threads WHERE id=$1', [t.id])).rows[0] || {}).assigned_to || null; }
-    const staffSee = async uid => { if (vis === 'all') return true; const u = (await q('SELECT id, role FROM users WHERE id=$1', [uid])).rows[0]; return !u || waBossWA(u) || tAssign === uid || (vis === 'mine_new' && !tAssign); };
+    const vis = await waVis(); let tAssign = null, tCo = []; if (vis !== 'all') { await waInboxInit(); const ta = (await q('SELECT assigned_to, co_assign FROM wa_threads WHERE id=$1', [t.id])).rows[0] || {}; tAssign = ta.assigned_to || null; tCo = ta.co_assign || []; }
+    const staffSee = async uid => { if (vis === 'all') return true; const u = (await q('SELECT id, role FROM users WHERE id=$1', [uid])).rows[0]; return !u || waBossWA(u) || tAssign === uid || tCo.includes(uid) || (vis === 'mine_new' && !tAssign); };
     for (const id of await waUsers(n)) {
       if (!(await staffSee(id))) continue;
       if (isNewLead) await q('INSERT INTO notifications(user_id,title,body,link) VALUES($1,$2,$3,$4)', [id, '🟢 New WhatsApp lead · ' + n.label, `${who}: ${pv}`, 'wa:' + t.id]);
@@ -3976,7 +3976,7 @@ app.get('/api/wa/threads', waNeed, wrap(async (req, res) => {
     COUNT(*) FILTER (WHERE ${WA_TAB.unassigned})::int unassigned, COUNT(*) FILTER (WHERE ${WA_TAB.closed})::int closed ${base}`, p)).rows[0];
   const tab = WA_TAB[req.query.tab] ? req.query.tab : null; if (tab) w.push(WA_TAB[tab]);
   if (+req.query.label) { p.push(+req.query.label); w.push(`$${p.length} = ANY(COALESCE(t.labels,'{}'))`); }
-  const rows = (await q(`SELECT t.*, l.name lead_name, l.company lead_company, l.stage lead_stage, c.name cust_name, c.company cust_company, au.name assigned_name,
+  const rows = (await q(`SELECT t.*, l.name lead_name, l.company lead_company, l.stage lead_stage, c.name cust_name, c.company cust_company, au.name assigned_name, (SELECT string_agg(cu.name, ', ' ORDER BY cu.name) FROM users cu WHERE cu.id=ANY(COALESCE(t.co_assign,'{}'))) co_names,
       (SELECT COUNT(*)::int FROM wa_messages m WHERE m.thread_id=t.id AND m.dir='in' AND m.id>COALESCE(r.last_read,0)) unread,
       (SELECT row_to_json(x) FROM (SELECT dir, type, body, fname, template, status, created_at FROM wa_messages m WHERE m.thread_id=t.id AND m.dir<>'note' ORDER BY m.id DESC LIMIT 1) x) last
     FROM wa_threads t LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN customers c ON c.id=t.customer_id LEFT JOIN wa_reads r ON r.thread_id=t.id AND r.user_id=$1 LEFT JOIN users au ON au.id=t.assigned_to
@@ -3986,7 +3986,7 @@ app.get('/api/wa/threads', waNeed, wrap(async (req, res) => {
   const un = {}; counts.forEach(x => { un[x.line] = x.n; });
   res.set('Cache-Control', 'no-store').json({ unread: un, tabs: tc, items: rows.map(t => ({ ...t, open: waOpen(t), title: t.lead_name || t.cust_name || t.name || '+' + t.wa_phone, preview: t.last ? (t.last.dir === 'out' ? 'You: ' : '') + waText(t.last) : '' })) });
 }));
-const waThreadFor = async id => (await q(`SELECT t.*, l.name lead_name, l.company lead_company, l.stage lead_stage, c.name cust_name, c.company cust_company FROM wa_threads t LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN customers c ON c.id=t.customer_id WHERE t.id=$1`, [id])).rows[0];
+const waThreadFor = async id => (await q(`SELECT t.*, (SELECT string_agg(cu.name, ', ' ORDER BY cu.name) FROM users cu WHERE cu.id=ANY(COALESCE(t.co_assign,'{}'))) co_names, l.name lead_name, l.company lead_company, l.stage lead_stage, c.name cust_name, c.company cust_company FROM wa_threads t LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN customers c ON c.id=t.customer_id WHERE t.id=$1`, [id])).rows[0];
 app.get('/api/wa/threads/:id', waNeed, wrap(async (req, res) => {
   await waInboxInit();
   const g = await waTh(req, res); if (!g) return; const t = await waThreadFor(g.id), n = g.num;
@@ -4046,6 +4046,19 @@ app.patch('/api/wa/threads/:id', waNeed, wrap(async (req, res) => {   // link to
       await waSys(t.id, uid ? `Assigned to ${un} by ${req.user.name}` : `Unassigned by ${req.user.name}`, req.user);
       if (uid && uid !== req.user.id) await notify([uid], '🟢 WhatsApp chat given to you', `${req.user.name} gave you the chat with ${t.name || '+' + t.wa_phone}`, null, 'wa:' + t.id);
     }
+  }
+  if (Array.isArray(b.assignees)) {
+    const ids = [...new Set(b.assignees.map(Number).filter(x => Number.isInteger(x) && x > 0))].slice(0, 20), names = {};
+    for (const uid of ids) { const u = (await q('SELECT id, name, role, brand_id, permissions, active FROM users WHERE id=$1', [uid])).rows[0];
+      if (!u || !u.active || !(isSuper(u) || can(u, 'whatsapp')) || !waSees(u, t.num)) return res.status(400).json({ error: `${u ? u.name : 'This person'} cannot use this WhatsApp number` }); names[uid] = u.name; }
+    const cur = (await q('SELECT assigned_to, co_assign FROM wa_threads WHERE id=$1', [t.id])).rows[0] || {}, before = [cur.assigned_to, ...(cur.co_assign || [])].filter(Boolean);
+    const main = ids[0] || null, co = ids.slice(1);
+    await q('UPDATE wa_threads SET assigned_to=$2, co_assign=$3 WHERE id=$1', [t.id, main, co]);
+    const added = ids.filter(x => !before.includes(x)), removed = before.filter(x => !ids.includes(x));
+    if (added.length || removed.length || main !== cur.assigned_to)
+      await waSys(t.id, ids.length ? `Assigned to ${ids.map(x => names[x]).join(', ')} by ${req.user.name}` : `Unassigned by ${req.user.name}`, req.user);
+    const tell = added.filter(x => x !== req.user.id);
+    if (tell.length) await notify(tell, '🟢 WhatsApp chat given to you', `${req.user.name} gave you the chat with ${t.name || '+' + t.wa_phone}${ids.length > 1 ? ` (with ${ids.length - 1} other${ids.length > 2 ? 's' : ''})` : ''}`, null, 'wa:' + t.id);
   }
   if (b.status !== undefined) {
     const st = b.status === 'closed' ? 'closed' : 'open';
@@ -4594,22 +4607,24 @@ app.delete('/api/wa/numbers/:id', superOnly, wrap(async (req, res) => {
 // who sees which chat: Super Admin & admins all; staff → all (default) / their own + unassigned / only their own
 const waBossWA = u => isSuper(u) || u.role === 'Admin';
 const waVis = async () => { const v = ((await q(`SELECT v FROM settings WHERE k='wa_vis'`).catch(() => ({ rows: [] }))).rows[0] || {}).v; return ['all', 'mine_new', 'mine'].includes(v) ? v : 'mine_new'; };   // default: own chats + new unassigned (best for business)
+const waAsgSQL = pp => `(t.assigned_to=${pp} OR ${pp}=ANY(COALESCE(t.co_assign,'{}')))`;   // main person or one of the extra people
 async function waVisSQL(u, uidParam) { if (waBossWA(u)) return null; const v = await waVis(); if (v === 'all') return null;
-  return v === 'mine' ? `t.assigned_to=${uidParam}` : `(t.assigned_to=${uidParam} OR t.assigned_to IS NULL)`; }
+  return v === 'mine' ? waAsgSQL(uidParam) : `(${waAsgSQL(uidParam)} OR t.assigned_to IS NULL)`; }
 async function waVisOK(u, t) { if (waBossWA(u)) return true; const v = await waVis(); if (v === 'all') return true; await waInboxInit();
-  const a = t.assigned_to === undefined ? ((await q('SELECT assigned_to FROM wa_threads WHERE id=$1', [t.id])).rows[0] || {}).assigned_to : t.assigned_to;
-  return a === u.id || (v === 'mine_new' && !a); }
+  const r = t.assigned_to === undefined || t.co_assign === undefined ? ((await q('SELECT assigned_to, co_assign FROM wa_threads WHERE id=$1', [t.id])).rows[0] || {}) : t;
+  const a = r.assigned_to; return a === u.id || (r.co_assign || []).includes(u.id) || (v === 'mine_new' && !a); }
 app.get('/api/wa/visibility', waNeed, wrap(async (req, res) => res.json({ vis: await waVis() })));
 app.put('/api/wa/visibility', superOnly, wrap(async (req, res) => { const v = ['all', 'mine_new', 'mine'].includes((req.body || {}).vis) ? req.body.vis : null; if (!v) return res.status(400).json({ error: 'Choose an option' });
   await q(`INSERT INTO settings(k,v) VALUES('wa_vis',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [v]); res.json({ ok: true }); }));
 // ---------- 🟢 Team inbox: tabs, assign, close, labels, internal notes, quick replies, auto-replies, reports ----------
 const WA_TAB = {
   new: `(COALESCE(t.status,'open')='open' AND t.assigned_to IS NULL AND NOT EXISTS (SELECT 1 FROM wa_messages mo WHERE mo.thread_id=t.id AND mo.dir='out' AND COALESCE(mo.sent_by_name,'')<>'Auto-reply'))`,
-  open: `COALESCE(t.status,'open')='open'`, mine: `(COALESCE(t.status,'open')='open' AND t.assigned_to=$1)`,
+  open: `COALESCE(t.status,'open')='open'`, mine: `(COALESCE(t.status,'open')='open' AND (t.assigned_to=$1 OR $1=ANY(COALESCE(t.co_assign,'{}'))))`,
   unassigned: `(COALESCE(t.status,'open')='open' AND t.assigned_to IS NULL)`, closed: `t.status='closed'` };
 async function waInboxInit() {
   if (ACC_READY.has('wai' + coId())) return;
   await q(`ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS assigned_to INT;
+    ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS co_assign INT[] DEFAULT '{}';
     ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open';
     ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS labels INT[] DEFAULT '{}';
     ALTER TABLE wa_threads ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
@@ -5798,6 +5813,8 @@ async function initBL() {
   ALTER TABLE bl_brand ADD COLUMN IF NOT EXISTS sign BYTEA;
   ALTER TABLE bl_brand ADD COLUMN IF NOT EXISTS sign_mime TEXT;
   ALTER TABLE bl_products ADD COLUMN IF NOT EXISTS purchase_incl BOOLEAN DEFAULT false;
+  ALTER TABLE bl_stock ADD COLUMN IF NOT EXISTS service_id INT;
+  UPDATE bl_stock b SET service_id=v.id FROM services v WHERE b.service_id IS NULL AND b.kind IN ('issue','return') AND substring(b.note from 'ticket #([0-9A-Za-z-]+)$')=v.ticket_no::text;
   ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS bill_kind TEXT DEFAULT 'regular';
   ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS bank JSONB;
   ALTER TABLE bl_docs ADD COLUMN IF NOT EXISTS show_seal BOOLEAN DEFAULT true;`);
@@ -5922,10 +5939,11 @@ const blProdIn = (b, old = {}) => {
   if (b.active !== undefined) o.active = !!b.active;
   return o;
 };
-const blStockMove = async (pid, qty, kind, docId, note, by) => {
+const blStockMove = async (pid, qty, kind, docId, note, by, svcId) => {
   if (!pid || !qty) return;
   const p = (await q('SELECT kind FROM bl_products WHERE id=$1', [pid])).rows[0]; if (!p || p.kind === 'service') return;
-  await q('INSERT INTO bl_stock(product_id,qty,kind,doc_id,note,by_name) VALUES($1,$2,$3,$4,$5,$6)', [pid, qty, kind, docId || null, note || null, by || null]);
+  await q('INSERT INTO bl_stock(product_id,qty,kind,doc_id,note,by_name,service_id) VALUES($1,$2,$3,$4,$5,$6,$7)', [pid, qty, kind, docId || null, note || null, by || null, svcId || null])
+    .catch(() => q('INSERT INTO bl_stock(product_id,qty,kind,doc_id,note,by_name) VALUES($1,$2,$3,$4,$5,$6)', [pid, qty, kind, docId || null, note || null, by || null]));
   await q('UPDATE bl_products SET stock=stock+$2, updated_at=now() WHERE id=$1', [pid, qty]);
 };
 app.get('/api/bl/products', need('billing', 'purchases'), wrap(async (req, res) => {
@@ -5960,7 +5978,20 @@ app.delete('/api/bl/products/:id', blNeed, delNeed, wrap(async (req, res) => {  
   res.json({ ok: true, hidden: !!used });
 }));
 app.get('/api/bl/products/:id/stock', need('billing', 'purchases'), wrap(async (req, res) => {
-  res.json((await q(`SELECT s.*, d.no doc_no, d.type doc_type FROM bl_stock s LEFT JOIN bl_docs d ON d.id=s.doc_id WHERE s.product_id=$1 ORDER BY s.id DESC LIMIT 200`, [+req.params.id])).rows);
+  res.json((await q(`SELECT s.*, d.no doc_no, d.type doc_type, v.ticket_no FROM bl_stock s LEFT JOIN bl_docs d ON d.id=s.doc_id LEFT JOIN services v ON v.id=s.service_id WHERE s.product_id=$1 ORDER BY s.id DESC LIMIT 200`, [+req.params.id])).rows);
+}));
+app.get('/api/bl/products/:id/svc', need('billing', 'purchases'), wrap(async (req, res) => {   // this product on service tickets: given / used / returned
+  await matInit();
+  const r = (await q(`SELECT m.service_id, v.ticket_no, v.status, COALESCE(c.company,c.name,'') customer, t.name technician, m.issued, m.used, m.returned, m.created_at
+    FROM svc_materials m JOIN services v ON v.id=m.service_id LEFT JOIN customers c ON c.id=v.customer_id LEFT JOIN users t ON t.id=v.technician_id
+    WHERE m.product_id=$1 AND m.status='issued' ORDER BY m.id DESC LIMIT 200`, [+req.params.id])).rows;
+  const sum = { given: 0, used: 0, returned: 0, out: 0 };
+  for (const x of r) {
+    const used = x.used == null ? null : +x.used, left = Math.max(0, +x.issued - (used ?? 0) - +x.returned);
+    x.with_eng = used == null && !['Resolved', 'Cancelled'].includes(x.status) ? +x.issued - +x.returned : (used != null ? left : 0);
+    sum.given += +x.issued; sum.used += used ?? 0; sum.returned += +x.returned; sum.out += Math.max(0, x.with_eng);
+  }
+  res.json({ items: r, sum });
 }));
 app.post('/api/bl/products/:id/stock', blNeed, wrap(async (req, res) => {    // manual stock in / out / set
   const b = req.body || {}, p = (await q('SELECT * FROM bl_products WHERE id=$1', [+req.params.id])).rows[0];
@@ -6003,8 +6034,9 @@ app.post('/api/bl/stock/bulk', blNeed, wrap(async (req, res) => {   // many item
 app.get('/api/bl/stock-log', need('billing', 'purchases'), wrap(async (req, res) => {   // timeline of every stock move
   const p = [], w = ['true'];
   if (req.query.q) { p.push('%' + req.query.q + '%'); w.push(`p.name ILIKE $${p.length}`); }
-  if (req.query.kind) { p.push(req.query.kind); w.push(`s.kind=$${p.length}`); }
-  res.json((await q(`SELECT s.id, s.qty, s.kind, s.note, s.by_name, s.created_at, p.name, p.unit, d.no doc_no, d.type doc_type, d.id doc_id FROM bl_stock s JOIN bl_products p ON p.id=s.product_id LEFT JOIN bl_docs d ON d.id=s.doc_id
+  if (req.query.kind === 'svc') w.push(`s.service_id IS NOT NULL`);
+  else if (req.query.kind) { p.push(req.query.kind); w.push(`s.kind=$${p.length}`); }
+  res.json((await q(`SELECT s.id, s.qty, s.kind, s.note, s.by_name, s.created_at, p.name, p.unit, d.no doc_no, d.type doc_type, d.id doc_id, s.service_id, v.ticket_no FROM bl_stock s JOIN bl_products p ON p.id=s.product_id LEFT JOIN bl_docs d ON d.id=s.doc_id LEFT JOIN services v ON v.id=s.service_id
     WHERE ${w.join(' AND ')} ORDER BY s.id DESC LIMIT ${Math.min(500, +req.query.limit || 100)}`, p)).rows);
 }));
 

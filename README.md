@@ -567,6 +567,34 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 75 — WhatsApp: give a chat to several people, easy "who can see" switch
+
+- **👥 Assign a chat to one or more people.** In a chat, tap the new **Assigned to** button (avatars + name, e.g. "Ravi +2"). Tap people to tick them; the first is the **★ Main** person ("Make main" changes it). Everyone ticked sees the chat, finds it in **Mine**, and gets a 🔔 when it is given to them and when the customer writes. The chat list shows "👤 Ravi +2". Clear = unassigned.
+- **👀 Who can see WhatsApp chats** (Super Admin, change any time — applies at once):
+  - ⭐ Assigned chats + new unassigned ones (default)
+  - 🔒 Only chats assigned to them
+  - 👀 All chats — anyone can see
+  Change it from the assign box (**Change**) or WhatsApp → ⚙ Setup → "Which chats do staff see?". Super Admin & Admins always see all chats.
+
+## Version 74 — Services: work form at allocation, many job types, Bill of Supply, stock links
+
+- **New service / job:** the 🧰 Work form is no longer on the create screen. It appears in the ticket under **Assign** (with the technician) — pick the engineer, add materials if needed, tap Update ticket.
+- **Job / issue type — choose one or more** (e.g. "Camera Issue, Network / Wi-Fi Issue"), when creating and in ✎ Edit. Filters and the dashboard chart count each type.
+- **Warranty & service** is no longer shown in the office / assign view. The engineer records it in the job report (Finish → "Warranty / service material received"). Cases already made still show in the ticket.
+- **Report book photo is optional** for the engineer.
+- **Service report bill type like invoices:** the engineer picks **🧾 Regular · GST** or **📄 Bill of Supply · no GST**. The report says "SERVICE REPORT — TAX INVOICE · with GST" or "SERVICE REPORT — BILL OF SUPPLY · without GST".
+- **Stock ↔ service tickets:** material given to the engineer, returned and used now links to its ticket:
+  - Billing → Inventory → 🕘 Timeline: "🧰 To engineer" / "↩ Back from engineer" with a **🔧 Ticket #** link, and a filter "Service material (tickets)".
+  - Product details → **🔧 Used in service tickets**: given, used, returned and **with engineers now**, with each ticket (tap to open).
+  - Older moves are linked to their ticket automatically.
+
+## Version 73 — WhatsApp screens fit every phone and laptop
+
+- **⚙ Setup is no longer cut off** on the WhatsApp page — ＋ Chat, 📋 Templates, 📊 and ⚙ Setup always fit in one row (laptop and phones down to 360 px wide).
+- WhatsApp setup on phones: the webhook URL / verify token boxes are wider with a small Copy button; number cards put the switch, 🤖 and Edit on their own line; "Last messages from Meta" uses the full width.
+- Templates page on phones: "＋ New marketing / utility template" is a full-width button under the heading.
+- Bulk WhatsApp on phones: campaign totals show 2 per row so nothing is cut off.
+
 ## Version 72 — Template Manager, 8 ready-made templates, safer password
 
 - **New page: WhatsApp Templates** (left menu, next to Bulk WhatsApp; also 📋 Templates on the WhatsApp page). Pick the number, then two sections:
