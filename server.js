@@ -199,13 +199,13 @@ const auth = wrap(async (req, res, next) => {
   if (req.path.startsWith('/calls/device/') && /^Bearer rgd_[A-Za-z0-9_-]{30,}$/.test(req.headers.authorization || '')) {   // Rago Calls phone app
     const dco = await coById(coFromTok(req.headers.authorization.slice(11))); if (!dco) return res.status(401).json({ error: 'Sign in again' }); CTX.enterWith({ s: dco.schema, c: dco.id });
     const th = crypto.createHash('sha256').update(req.headers.authorization.slice(7)).digest('hex');
-    const u = (await q(`SELECT u.id,u.name,u.email,u.phone,u.role,u.job_role,u.username,u.permissions,u.active,u.brand_id, b.name brand_name, dv.id device_id FROM call_devices dv JOIN users u ON u.id=dv.user_id LEFT JOIN brands b ON b.id=u.brand_id WHERE dv.token_hash=$1 AND u.active AND dv.active`, [th])).rows[0];
+    const u = (await q(`SELECT u.id,u.name,u.email,u.phone,u.role,u.job_role,u.username,u.permissions,u.active,u.brand_id,u.wa_lines, b.name brand_name, dv.id device_id FROM call_devices dv JOIN users u ON u.id=dv.user_id LEFT JOIN brands b ON b.id=u.brand_id WHERE dv.token_hash=$1 AND u.active AND dv.active`, [th])).rows[0];
     if (!u) return res.status(401).json({ error: 'This phone is signed out. Sign in again in the Rago Calls app.' });
     req.user = u; await planApply(req); return next();
   }
   const d = unsign(cookies(req.headers.cookie).gz);
   if (d && d.c && d.c !== 1) { const co = await coById(d.c); if (!co || co.status !== 'active') return res.status(401).json({ error: 'Login required' }); await ensureCo(co); CTX.enterWith({ s: co.schema, c: co.id }); }
-  const u = d && (await q('SELECT u.id,u.name,u.email,u.phone,u.role,u.job_role,u.username,u.permissions,u.active,u.brand_id,u.photo_v,u.created_at, b.name brand_name FROM users u LEFT JOIN brands b ON b.id=u.brand_id WHERE u.id=$1 AND u.active', [d.id])).rows[0];
+  const u = d && (await q('SELECT u.id,u.name,u.email,u.phone,u.role,u.job_role,u.username,u.permissions,u.active,u.brand_id,u.wa_lines,u.photo_v,u.created_at, b.name brand_name FROM users u LEFT JOIN brands b ON b.id=u.brand_id WHERE u.id=$1 AND u.active', [d.id])).rows[0];
   if (!u) return res.status(401).json({ error: 'Login required' });
   req.user = u; await planApply(req); seen(req);
   if (req.method === 'GET' && !u.brand_id && +req.headers['x-branch'] && !+req.query.brand) req.query.brand = String(+req.headers['x-branch']);   // top branch switcher
@@ -604,6 +604,7 @@ async function initV2() {
   ALTER TABLE users ADD COLUMN IF NOT EXISTS photo BYTEA;
   ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_mime TEXT;
   ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_v INT DEFAULT 0;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS wa_lines TEXT[];
   ALTER TABLE payments ADD COLUMN IF NOT EXISTS received_by TEXT;
   CREATE TABLE IF NOT EXISTS service_voice (id SERIAL PRIMARY KEY, service_id INT NOT NULL REFERENCES services(id) ON DELETE CASCADE, user_id INT, user_name TEXT, role TEXT,
     audio BYTEA NOT NULL, mime TEXT, duration INT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now());
@@ -850,7 +851,7 @@ app.get('/api/users/logins', superOnly, wrap(async (req, res) => {
   pev('logins_viewed', req.user.name, { n: out.length }).catch(() => {});
   res.set('Cache-Control', 'no-store').json(out);
 }));
-app.get('/api/users', need('team'), wrap(async (req, res) => res.json((await q(`SELECT u.id,u.name,u.email,u.phone,u.role,u.job_role,u.username,u.permissions,u.active,u.brand_id,u.photo_v,u.created_at,u.pay_brand_id,to_char(u.join_date,'YYYY-MM-DD') join_date,to_char(u.dob,'YYYY-MM-DD') dob,${isSuper(req.user) ? 'u.salary, u.att_rules, u.pay_info' : 'NULL salary'}, COALESCE(b.name, pb.name) brand FROM users u LEFT JOIN brands b ON b.id=u.brand_id LEFT JOIN brands pb ON pb.id=u.pay_brand_id WHERE true${brUserSQL(req)} ORDER BY u.active DESC, u.role, u.name`)).rows.map(pub).map(fvRateAdd(req.user, await fvCfg())))));
+app.get('/api/users', need('team'), wrap(async (req, res) => res.json((await q(`SELECT u.id,u.name,u.email,u.phone,u.role,u.job_role,u.username,u.permissions,u.active,u.brand_id,u.wa_lines,u.photo_v,u.created_at,u.pay_brand_id,to_char(u.join_date,'YYYY-MM-DD') join_date,to_char(u.dob,'YYYY-MM-DD') dob,${isSuper(req.user) ? 'u.salary, u.att_rules, u.pay_info' : 'NULL salary'}, COALESCE(b.name, pb.name) brand FROM users u LEFT JOIN brands b ON b.id=u.brand_id LEFT JOIN brands pb ON pb.id=u.pay_brand_id WHERE true${brUserSQL(req)} ORDER BY u.active DESC, u.role, u.name`)).rows.map(pub).map(fvRateAdd(req.user, await fvCfg())))));
 app.post('/api/users', need('team'), wrap(async (req, res) => {
   const b = req.body || {};
   if (!b.name || !b.email || !b.phone) return res.status(400).json({ error: 'Name, email and phone are required' });
@@ -880,6 +881,7 @@ app.post('/api/users', need('team'), wrap(async (req, res) => {
   if (b.pay_info) await q('UPDATE users SET pay_info=$2 WHERE id=$1', [r.rows[0].id, JSON.stringify(pinfo)]);
   await pwKeep(r.rows[0].id, password);
   if (isDate(b.dob)) await q('UPDATE users SET dob=$2 WHERE id=$1', [r.rows[0].id, b.dob]);
+  if (b.wa_lines !== undefined) await q('UPDATE users SET wa_lines=$2 WHERE id=$1', [r.rows[0].id, waLinesClean(b.wa_lines)]);
   res.json({ user: pub({ ...r.rows[0], pay_info: isSuper(req.user) ? pinfo : undefined }), credentials: { username, password } });
 }));
 app.patch('/api/users/:id', need('team'), wrap(async (req, res) => {
@@ -903,6 +905,7 @@ app.patch('/api/users/:id', need('team'), wrap(async (req, res) => {
      pay.salary ?? cur.salary, pay.join_date !== undefined ? pay.join_date : cur.join_date, pay.pay_brand_id !== undefined ? pay.pay_brand_id : (cur.pay_brand_id ?? br.id), cur.id]);
   if (pay.att_rules) await q('UPDATE users SET att_rules=$2 WHERE id=$1', [cur.id, JSON.stringify(pay.att_rules)]);
   if (b.dob !== undefined) await q('UPDATE users SET dob=$2 WHERE id=$1', [cur.id, isDate(b.dob) ? b.dob : null]);
+  if (b.wa_lines !== undefined) await q('UPDATE users SET wa_lines=$2 WHERE id=$1', [cur.id, waLinesClean(b.wa_lines)]);
   if (b.pay_info && isSuper(req.user)) { const pi = cleanPayInfo(b.pay_info, cur.pay_info), pe = payInfoErr(pi); if (pe) return res.status(400).json({ error: pe }); await q('UPDATE users SET pay_info=$2 WHERE id=$1', [cur.id, JSON.stringify(pi)]); }
   if (isSuper(req.user) && b.fv_rate !== undefined) await fvSetRate(cur.id, b.fv_rate);
   if (b.job_role !== undefined || role !== cur.role) await q('UPDATE users SET job_role=$2 WHERE id=$1', [cur.id, jobRole(role, b.job_role !== undefined ? b.job_role : cur.job_role)]);
@@ -1080,6 +1083,11 @@ app.get('/api/services/engineers', need('service_assign', 'service_create', 'ser
   out.sort((x, y) => rank(x) - rank(y) || x.jobs.length - y.jobs.length || x.name.localeCompare(y.name));
   res.json({ items: out, free: out.filter(x => x.state === 'free').length, busy: out.filter(x => x.state === 'busy').length, away: out.filter(x => x.state === 'away').length });
 }));
+// a ticket belongs to a month if it was created then, is still open, OR its work was finished / resolved / paid in that month
+// (created in Nov, finished + paid in Dec → shows in December too, where its money was received)
+const svcMonthW = n => { const ym = c => `to_char(${c} AT TIME ZONE 'Asia/Kolkata','YYYY-MM')=$${n}`;
+  return `(${ym('s.submitted_on')} OR (s.status NOT IN ('Resolved','Cancelled') AND to_char(s.submitted_on AT TIME ZONE 'Asia/Kolkata','YYYY-MM')<$${n}) OR ${ym('s.work_done_on')} OR ${ym('s.resolved_on')}
+    OR EXISTS (SELECT 1 FROM payments yy WHERE yy.service_id=s.id AND COALESCE(yy.approval,'')<>'Rejected' AND to_char(yy.paid_on,'YYYY-MM')=$${n}))`; };
 app.get('/api/services/counts', wrap(async (req, res) => {
   const { type, tech, kind, brand, q: search } = req.query, p = [], w = []; scope(req.user, p, w);   // counts follow the same filters as the list
   const add = (c, v) => { p.push(v); w.push(c.replace('?', '$' + p.length)); };
@@ -1088,7 +1096,7 @@ app.get('/api/services/counts', wrap(async (req, res) => {
   if (brand && !req.user.brand_id && !isTech(req.user)) add('s.brand_id=?', +brand);
   if (tech && !isTech(req.user)) add('s.technician_id=?', tech);
   if (search) { p.push('%' + search + '%'); const n = p.length; p.push(String(search).replace(/\D/g, '')); w.push(`(c.name ILIKE $${n} OR s.request_details ILIKE $${n} OR c.phone ILIKE $${n} OR s.ticket_no::text=$${n + 1})`); }
-  if (/^\d{4}-\d{2}$/.test(req.query.month || '')) { p.push(req.query.month); w.push(`(to_char(s.submitted_on AT TIME ZONE 'Asia/Kolkata','YYYY-MM')=$${p.length} OR (s.status NOT IN ('Resolved','Cancelled') AND to_char(s.submitted_on AT TIME ZONE 'Asia/Kolkata','YYYY-MM')<$${p.length}))`); }
+  if (/^\d{4}-\d{2}$/.test(req.query.month || '')) { p.push(req.query.month); w.push(svcMonthW(p.length)); }
   const r = await q(`SELECT s.status, COUNT(*)::int n FROM services s LEFT JOIN customers c ON c.id=s.customer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} GROUP BY s.status`, p);
   const out = { ALL: 0 }; r.rows.forEach(x => { out[x.status] = x.n; out.ALL += x.n; });
   out.UNASSIGNED = (await q(`SELECT COUNT(*)::int n FROM services s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.technician_id IS NULL AND s.status NOT IN ('Resolved','Cancelled')${w.length ? ' AND ' + w.join(' AND ') : ''}`, p)).rows[0].n;
@@ -1108,7 +1116,7 @@ app.get('/api/services', wrap(async (req, res) => {
   if (tech && !isTech(req.user)) add('s.technician_id=?', tech);
   if (approval) add('s.approval=?', approval);
   if (search) { p.push('%' + search + '%'); const n = p.length; p.push(search.replace(/\D/g, '')); w.push(`(c.name ILIKE $${n} OR s.request_details ILIKE $${n} OR c.phone ILIKE $${n} OR s.ticket_no::text=$${n + 1})`); }
-  if (/^\d{4}-\d{2}$/.test(req.query.month || '')) { p.push(req.query.month); w.push(`(to_char(s.submitted_on AT TIME ZONE 'Asia/Kolkata','YYYY-MM')=$${p.length} OR (s.status NOT IN ('Resolved','Cancelled') AND to_char(s.submitted_on AT TIME ZONE 'Asia/Kolkata','YYYY-MM')<$${p.length}))`); }
+  if (/^\d{4}-\d{2}$/.test(req.query.month || '')) { p.push(req.query.month); w.push(svcMonthW(p.length)); }
   if (req.query.billing) w.push(`(s.status='Billing' OR (s.bill_state='Billed' AND s.status='Awaiting Payment'))`);
   if (req.query.board) {   // pipeline view: every open ticket + the latest 15 resolved
     const base = w.length ? w.join(' AND ') + ' AND ' : '';
@@ -1228,7 +1236,10 @@ app.patch('/api/services/:id', need('service_edit', 'service_assign'), wrap(asyn
     }
   }
   if ((await q('SELECT 1 FROM chats WHERE service_id=$1', [cur.id])).rows.length) { const ns = (await q('SELECT * FROM services WHERE id=$1', [cur.id])).rows[0]; if (ns) await svcChat(ns).catch(() => {}); }   // engineer changed → ticket chat members follow
-  res.json({ ok: true });
+  // newly assigned people whose phone has no alerts turned on → tell the person assigning, so they can call
+  const fresh = [newTech, newHelp].filter(Boolean).map(Number);
+  const nopush = fresh.length ? (await q(`SELECT u.name FROM users u WHERE u.id=ANY($1::int[]) AND NOT EXISTS (SELECT 1 FROM push_subs p WHERE p.user_id=u.id)`, [fresh])).rows.map(r => r.name) : [];
+  res.json({ ok: true, nopush });
 }));
 
 // ----- technician step-by-step flow -----
@@ -3450,7 +3461,9 @@ async function svcChat(s) {
 }
 app.post('/api/services/:id/chat', wrap(async (req, res) => {
   const s = await mine(req, res); if (!s) return;
-  const c = await svcChat(s); res.json({ id: c.id });
+  const c = await svcChat(s);
+  if (!(await chatFor(req.user, c.id))) return res.json({ id: null, note: 'Only the Super Admin, this branch’s Admins and the engineers on this ticket are in this chat.' });
+  res.json({ id: c.id });
 }));
 app.post('/api/leads/:id/chat', need('leads'), wrap(async (req, res) => {
   const l = await leadOK(req, res, req.params.id); if (!l) return;
@@ -4083,7 +4096,13 @@ async function waCfg(fresh) {
 const waLineOf = async phoneId => { const c = await waCfg(); const n = c.numbers.find(x => x.phone_id && x.phone_id === String(phoneId)); return n ? n.key : null; };
 const waReady = n => !!(n && n.token && n.phone_id);
 // who sees a number: Super Admin all; others only switched-on numbers of their brand (or numbers shared by all brands)
-const waSees = (u, n) => !!n && (isSuper(u) || (n.enabled && (!u.brand_id || !n.brand_id || n.brand_id === u.brand_id)));
+const waSees = (u, n) => !!n && (isSuper(u) || (n.enabled && (!u.brand_id || !n.brand_id || n.brand_id === u.brand_id) && (!Array.isArray(u.wa_lines) || u.wa_lines.includes(n.key))));
+// null = every number of their brand · [] = no number · ['service', …] = only these
+const waLinesClean = v => Array.isArray(v) ? [...new Set(v.map(x => String(x || '').slice(0, 40)).filter(Boolean))].slice(0, 50) : null;
+app.get('/api/wa/lines-all', need('team'), wrap(async (req, res) => {
+  let L = []; try { L = (await waCfg()).numbers; } catch (e) {}
+  res.set('Cache-Control', 'no-store').json({ items: L.filter(n => n.enabled).map(n => ({ key: n.key, title: n.label || n.name || n.key, purpose: n.purpose, brand_id: n.brand_id, number: n.number || '' })) });
+}));
 const waMine = async u => (await waCfg()).numbers.filter(n => waSees(u, n));
 const waMineR = async req => (await waMine(req.user)).filter(n => !brQ(req) || !n.brand_id || n.brand_id === brQ(req));
 const waDigits = p => { let d = String(p || '').replace(/\D/g, ''); if (d.length === 10) d = '91' + d; return d; };
@@ -4184,7 +4203,7 @@ async function waTh(req, res) {
   if (!(await waVisOK(req.user, t))) { res.status(403).json({ error: 'This chat is given to another person — ask the admin to assign it to you' }); return null; }
   t.num = n; return t;
 }
-const waUsers = async n => (await q(`SELECT id, role, brand_id FROM users WHERE active AND (role=$1 OR 'whatsapp'=ANY(permissions))`, [SUPER])).rows.filter(u => waSees(u, n)).map(r => r.id);
+const waUsers = async n => (await q(`SELECT id, role, brand_id, wa_lines FROM users WHERE active AND (role=$1 OR 'whatsapp'=ANY(permissions))`, [SUPER])).rows.filter(u => waSees(u, n)).map(r => r.id);
 const waText = m => m.type === 'text' ? m.body : m.type === 'image' ? '📷 Photo' + (m.body ? ' · ' + m.body : '') : m.type === 'document' ? '📄 ' + (m.fname || 'Document') : m.type === 'audio' ? '🎤 Voice message'
   : m.type === 'video' ? '🎬 Video' : m.type === 'sticker' ? '🙂 Sticker' : m.type === 'location' ? '📍 Location' : m.type === 'template' ? '📋 ' + (m.body || m.template || 'Template') : m.type === 'reaction' ? (m.body || '👍') : (m.body || 'Message');
 // ---------- webhook (Meta calls this) ----------
@@ -4410,7 +4429,7 @@ app.patch('/api/wa/threads/:id', waNeed, wrap(async (req, res) => {   // link to
   await waInboxInit();
   if (b.assigned_to !== undefined) {
     const uid = +b.assigned_to || null; let un = null;
-    if (uid) { const u = (await q('SELECT id, name, role, brand_id, permissions, active FROM users WHERE id=$1', [uid])).rows[0]; if (!u || !u.active || !(isSuper(u) || can(u, 'whatsapp')) || !waSees(u, t.num)) return res.status(400).json({ error: 'This person cannot use this WhatsApp number' }); un = u.name; }
+    if (uid) { const u = (await q('SELECT id, name, role, brand_id, permissions, active, wa_lines FROM users WHERE id=$1', [uid])).rows[0]; if (!u || !u.active || !(isSuper(u) || can(u, 'whatsapp')) || !waSees(u, t.num)) return res.status(400).json({ error: 'This person cannot use this WhatsApp number' }); un = u.name; }
     if (uid !== t.assigned_to) {
       await q('UPDATE wa_threads SET assigned_to=$2 WHERE id=$1', [t.id, uid]);
       if (uid) await q('UPDATE leads SET assigned_to=$2, updated_at=now() WHERE id=(SELECT lead_id FROM wa_threads WHERE id=$1) AND assigned_to IS NULL', [t.id, uid]).catch(() => {});
@@ -4420,7 +4439,7 @@ app.patch('/api/wa/threads/:id', waNeed, wrap(async (req, res) => {   // link to
   }
   if (Array.isArray(b.assignees)) {
     const ids = [...new Set(b.assignees.map(Number).filter(x => Number.isInteger(x) && x > 0))].slice(0, 20), names = {};
-    for (const uid of ids) { const u = (await q('SELECT id, name, role, brand_id, permissions, active FROM users WHERE id=$1', [uid])).rows[0];
+    for (const uid of ids) { const u = (await q('SELECT id, name, role, brand_id, permissions, active, wa_lines FROM users WHERE id=$1', [uid])).rows[0];
       if (!u || !u.active || !(isSuper(u) || can(u, 'whatsapp')) || !waSees(u, t.num)) return res.status(400).json({ error: `${u ? u.name : 'This person'} cannot use this WhatsApp number` }); names[uid] = u.name; }
     const cur = (await q('SELECT assigned_to, co_assign FROM wa_threads WHERE id=$1', [t.id])).rows[0] || {}, before = [cur.assigned_to, ...(cur.co_assign || [])].filter(Boolean);
     const main = ids[0] || null, co = ids.slice(1);
@@ -5038,7 +5057,7 @@ app.post('/api/wa/threads/:id/note', waNeed, wrap(async (req, res) => {
 }));
 app.get('/api/wa/people', waNeed, wrap(async (req, res) => {
   const n = (await waCfg()).by[String(req.query.line || '')]; if (!n || !waSees(req.user, n)) return res.json({ items: [] });
-  const rows = (await q(`SELECT id, name, role, brand_id, permissions FROM users WHERE active ORDER BY lower(name)`)).rows.filter(u => (isSuper(u) || can(u, 'whatsapp')) && waSees(u, n));
+  const rows = (await q(`SELECT id, name, role, brand_id, permissions, wa_lines FROM users WHERE active ORDER BY lower(name)`)).rows.filter(u => (isSuper(u) || can(u, 'whatsapp')) && waSees(u, n));
   res.json({ items: rows.map(u => ({ id: u.id, name: u.name, role: u.role })) });
 }));
 // labels
@@ -5677,7 +5696,8 @@ const fvKm = pts => {
     const d = fvHav(a, p), hrs = Math.max(1 / 3600, (new Date(p.at) - new Date(a.at)) / 3600e3);
     if (d * 1000 < Math.max(25, Math.min(p.acc || 0, 80))) continue;       // jitter
     if (d / hrs > 150 && d > 0.5) continue;                                // a jump no vehicle makes
-    km += d; a = p;
+    // points far apart (phone locked / app in background) → the straight line cuts the corners of the road: add the usual road factor
+    km += d > 0.3 ? d * 1.25 : d; a = p;
   }
   return Math.round(km * 100) / 100;
 };
@@ -7263,6 +7283,7 @@ async function initV29() {
   ALTER TABLE wc_cases ADD COLUMN IF NOT EXISTS transport JSONB DEFAULT '[]';
   CREATE TABLE IF NOT EXISTS bl_media (id SERIAL PRIMARY KEY, doc_id INT REFERENCES bl_docs(id) ON DELETE CASCADE, kind TEXT, data BYTEA, mime TEXT, created_at TIMESTAMPTZ DEFAULT now());
   CREATE TABLE IF NOT EXISTS call_devices (id SERIAL PRIMARY KEY, user_id INT NOT NULL, token_hash TEXT UNIQUE NOT NULL, name TEXT, sim_label TEXT, sim_slot INT, active BOOLEAN DEFAULT true, last_seen TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now());
+  ALTER TABLE call_devices ADD COLUMN IF NOT EXISTS last_sync TIMESTAMPTZ; ALTER TABLE call_devices ADD COLUMN IF NOT EXISTS sync_stats JSONB;
   CREATE TABLE IF NOT EXISTS calls (id SERIAL PRIMARY KEY, user_id INT NOT NULL, user_name TEXT, brand_id INT, device_id INT, phone TEXT NOT NULL, contact TEXT, direction TEXT, duration INT DEFAULT 0, sim_label TEXT,
     started_at TIMESTAMPTZ NOT NULL, status TEXT DEFAULT 'pending', lead_id INT, decided_by TEXT, decided_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now(), UNIQUE(user_id, phone, started_at));
   ALTER TABLE calls ADD COLUMN IF NOT EXISTS ignore_reason TEXT; ALTER TABLE calls ADD COLUMN IF NOT EXISTS ignore_by TEXT; ALTER TABLE calls ADD COLUMN IF NOT EXISTS ignore_note TEXT;
@@ -7399,20 +7420,25 @@ app.post('/api/calls/device/sim', wrap(async (req, res) => {
 app.post('/api/calls/device/sync', wrap(async (req, res) => {    // calls from the chosen SIM; only those of the set length or longer are kept
   const b = req.body || {}, cfg = await callCfg(), u = req.user, list = (Array.isArray(b.calls) ? b.calls : []).slice(0, 500);
   await q('UPDATE call_devices SET last_seen=now() WHERE id=$1', [u.device_id]);
-  let added = 0, onLead = 0, skipped = 0;
+  let added = 0, onLead = 0, skipped = 0, short = 0, dup = 0, off = 0, bad = 0;
   for (const c of list) {
     const ph = String(c.phone || '').replace(/[^\d+]/g, '').slice(0, 20), dg = digits(ph), dur = Math.max(0, Math.round(+c.duration || 0)), at = new Date(c.started_at);
     const dir = ['incoming', 'outgoing'].includes(c.direction) ? c.direction : 'incoming';
-    if (dg.length < 7 || isNaN(at) || dur < cfg.min_sec || (dir === 'incoming' && !cfg.incoming) || (dir === 'outgoing' && !cfg.outgoing)) { skipped++; continue; }
+    if (dg.length < 7 || isNaN(at)) { skipped++; bad++; continue; }
+    if (dur < cfg.min_sec) { skipped++; short++; continue; }
+    if ((dir === 'incoming' && !cfg.incoming) || (dir === 'outgoing' && !cfg.outgoing)) { skipped++; off++; continue; }
     const lead = (await q(`SELECT id FROM leads WHERE right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=$1 ${u.brand_id ? 'AND brand_id=$2' : ''} ORDER BY id DESC LIMIT 1`, u.brand_id ? [dg.slice(-10), u.brand_id] : [dg.slice(-10)])).rows[0];
     const r = await q(`INSERT INTO calls(user_id,user_name,brand_id,device_id,phone,contact,direction,duration,sim_label,started_at,status,lead_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (user_id,phone,started_at) DO NOTHING RETURNING id`,
       [u.id, u.name, u.brand_id || null, u.device_id, ph, String(c.name || '').slice(0, 120) || null, dir, dur, String(b.sim_label || c.sim || '').slice(0, 60) || null, at, lead ? 'existing' : 'pending', lead ? lead.id : null]);
-    if (!r.rows.length) { skipped++; continue; }
+    if (!r.rows.length) { skipped++; dup++; continue; }
     if (lead) { onLead++; await leadLog(lead.id, u.name, `📞 ${dir === 'outgoing' ? 'Called' : 'Call from'} ${ph} · ${Math.floor(dur / 60)} min ${dur % 60} s`); await q('UPDATE leads SET last_contact=now() WHERE id=$1', [lead.id]); }
     else added++;
   }
   if (added) notifyLink([u.id], 'New call leads', `${added} call${added > 1 ? 's' : ''} of ${Math.round(cfg.min_sec / 60)}+ min waiting — tap to add to Leads`, 'calls').catch(() => {});
-  res.json({ ok: true, added, on_lead: onLead, skipped, min_sec: cfg.min_sec });
+  // what this sync did — shown under the phone so the office can see it really syncs (and why calls are not listed)
+  const stats = { read: list.length, added, on_lead: onLead, short, dup, off, bad, min_sec: cfg.min_sec };
+  await q('UPDATE call_devices SET last_sync=now(), sync_stats=$2 WHERE id=$1', [u.device_id, JSON.stringify(stats)]).catch(() => {});
+  res.json({ ok: true, added, on_lead: onLead, skipped, short, dup, min_sec: cfg.min_sec });
 }));
 app.get('/api/calls', need('calls'), wrap(async (req, res) => {
   const p = [], st = ['pending', 'accepted', 'ignored', 'existing', 'ignore_req'].includes(req.query.status) ? req.query.status : 'pending';
@@ -7422,7 +7448,7 @@ app.get('/api/calls', need('calls'), wrap(async (req, res) => {
   const cnt = (await q(`SELECT status, COUNT(*)::int n FROM calls c WHERE ${sc2} GROUP BY status`, p2)).rows.reduce((o, r) => (o[r.status] = r.n, o), {});
   const p4 = [], sc4 = callSee(req.user, p4);
   const staff = sc4 === `c.user_id=$1` ? [] : (await q(`SELECT DISTINCT c.user_id id, c.user_name name FROM calls c WHERE ${sc4} ORDER BY 2`, p4)).rows;
-  const p3 = [req.user.id], devs = (await q(`SELECT id, name, sim_label, sim_slot, last_seen, created_at FROM call_devices WHERE user_id=$1 AND active ORDER BY id DESC`, p3)).rows;
+  const p3 = [req.user.id], devs = (await q(`SELECT id, name, sim_label, sim_slot, last_seen, last_sync, sync_stats, created_at FROM call_devices WHERE user_id=$1 AND active ORDER BY id DESC`, p3)).rows;
   res.json({ items, counts: cnt, cfg: await callCfg(), devices: devs, staff, admin: callAdmin(req.user), apk: fs.existsSync(path.join(__dirname, 'public', 'app', 'rago-calls.apk')) });
 }));
 const callGet = async (req, res) => { const p = [+req.params.id], sc = callSee(req.user, p); const c = (await q(`SELECT c.* FROM calls c WHERE c.id=$1 AND ${sc}`, p)).rows[0]; if (!c) res.status(404).json({ error: 'Call not found' }); return c; };
@@ -7675,7 +7701,7 @@ app.get('/api/calls/staff', wrap(async (req, res) => {
   const p = []; let w = `u.active AND (u.role=$1 OR 'calls'=ANY(u.permissions))`; p.push(SUPER);
   if (!isSuper(req.user) && req.user.brand_id) { p.push(req.user.brand_id); w += ` AND u.brand_id=$${p.length}`; }
   const rows = (await q(`SELECT u.id, u.name, u.role, COALESCE(u.call_sim,'all') sim, b.name brand,
-    (SELECT json_agg(json_build_object('id',d.id,'name',d.name,'sim_label',d.sim_label,'last_seen',d.last_seen) ORDER BY d.id DESC) FROM call_devices d WHERE d.user_id=u.id AND d.active) devices
+    (SELECT json_agg(json_build_object('id',d.id,'name',d.name,'sim_label',d.sim_label,'last_seen',d.last_seen,'last_sync',d.last_sync,'sync_stats',d.sync_stats) ORDER BY d.id DESC) FROM call_devices d WHERE d.user_id=u.id AND d.active) devices
     FROM users u LEFT JOIN brands b ON b.id=u.brand_id WHERE ${w} AND u.role<>$1${brUserSQL(req)} ORDER BY lower(u.name)`, p)).rows;
   res.json(rows);
 }));

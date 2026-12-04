@@ -567,6 +567,34 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 95 — Service month, field km and call sync checks
+
+- **Service list by month:** a ticket now shows in every month it belongs to: the month it was created, plus the month its work was finished, resolved or paid. Example: created in November, finished and paid in December → it shows in **December** too, where the money came in (and still in November, where it started). The payment itself was always saved on the day it was received, so Dashboard, Payments and Staff report already counted it in December.
+- **Field visit km:** with no Google Maps key, km come from the phone's GPS points. When the phone is locked, points are far apart and the straight line between them cut the road's corners, so the map km came out lower than the odometer. Long gaps now get the usual road factor (× 1.25), like the straight-line estimate. For exact road km, add the Google Maps key in Field visits → settings.
+- **Call sync:** under each phone, Call leads now shows what the last sync did: calls read, new, added to existing leads, **too short (under the set minutes, not kept)**, already in. If a phone has not synced for over a day, it shows a red warning with the fix (open the app, battery "No restrictions", Sync now).
+
+## Version 94 — Warn when the new engineer's phone alerts are off
+
+- Re-assigning a job (including a Work Pending job) to another engineer was checked again: the new engineer gets "New job assigned" in the 🔔 bell, the job moves to Assigned, and the old engineer gets "Service reallocated".
+- The phone only rings if that engineer has turned on alerts on their phone. Now, when you assign someone whose phone alerts are OFF, the CRM tells you straight away ("📵 … has phone alerts turned OFF — please call them") with the steps to turn them on: 🔔 bell → Turn on → Allow.
+
+## Version 93 — Full QA pass (all roles, desktop + phone)
+
+- Tested on a test server with 10 customers, 2 Admins (one per brand), a Sales user, a Sales Admin and 5 engineers: tickets, assigning, start/photos/finish (Free, Paid, Pay later, Billing), pending, admin settle, leads, leave/permission, quotations, invoices, payments, notifications and permission blocks — 95/95 checks passed.
+- Every menu opened as Super Admin, Admin, Sales Admin, Sales and Technician on desktop and phone: no script errors, no sideways scrolling.
+- Fixed: Sales staff opening a ticket saw a "Not found" pop-up and the ticket chat stayed on "Loading…". They now see a short note that the ticket chat is only for the Super Admin, branch Admins and the engineers on the ticket.
+
+## Version 92 — Choose which WhatsApp numbers each person can use
+
+- **Team → Add / Edit member**: when **WhatsApp** is ticked, a new box **"🟢 WhatsApp numbers they can use"** lists every number of their brand (Sales, Service…). Tick only the ones this person should see and reply on — e.g. service engineers → Service number, sales staff → Sales number.
+- New service engineers start with only the Service number(s) ticked; everyone else starts with all numbers.
+- Existing staff keep seeing every number of their brand until you change it.
+- Chats can only be assigned to people who can use that number. Super Admin always sees all numbers.
+
+## Version 91 — WhatsApp number form: lead switch only for Sales numbers
+
+- In **WhatsApp setup → Edit number**, the "New number → create a lead" switch now shows only for **Sales** numbers. It never did anything on Service numbers (service chats don't create leads), so it is hidden there to avoid confusion.
+
 ## Version 90 — Google review link sent with every service report
 
 - When the service report is sent on WhatsApp (from Rago, automatically after the customer replies, or "Send from my phone instead"), the message now ends with that branch's Google review link:
