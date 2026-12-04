@@ -567,6 +567,16 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 86 — Every permission separate, leave cancel request, delete only for Super Admin
+
+- **Permissions one by one** — when creating a user nothing is ticked; tick only what they need (or "Tick the usual set for this role"). Bundled permissions are split:
+  - Billing: Billing menu · Quotations · Tax invoices & credit notes · Proforma · Delivery challans · Record payments · Add/edit products · Edit stock · Billing reports · Purchases & vendors · Expenses · Profit & loss
+  - Settings lists: Lead sources & interests · Call-ignore reasons · Product & expense categories
+  - Attendance & pay: Approve requests · Mark attendance · Payroll · Give salary advances
+  - Existing staff keep exactly what they could do before (given the new separate items automatically once).
+- **Deleting is only for the Super Admin** — the "Delete records" permission is removed, and "Delete my account" shows only for the Super Admin.
+- **Leave cancel request** — an employee can ask to cancel an approved leave / permission / week-off (with a reason). The Super Admin gets a notification, sees it under Attendance → Requests → Waiting and taps **Approve cancel** or **Keep the leave**. Pending requests can still be cancelled straight away.
+
 ## Version 85 — Complaint / feedback box on every service report
 
 - Every service report now shows a **"📞 Complaint or feedback?"** box on the left, beside the seal, with your message and a tap-to-call number. It always shows — if no number is set, the branch phone is used.

@@ -117,15 +117,28 @@ const PERMS = [
   { k: 'view_charges', l: 'See charges', g: 'Actions' }, { k: 'view_phone', l: 'See customer phone', g: 'Actions' },
   { k: 'types', l: 'Add issue types & job types', g: 'Actions' },
   { k: 'customer_edit', l: 'Edit customer name, company & phone', g: 'Actions' },
-  { k: 'billing', l: 'Billing — quotations, invoices, products, stock & payments', g: 'Actions' },
-  { k: 'stock_edit', l: 'Edit stock by hand — stock in, stock out, set stock', g: 'Actions' },
-  { k: 'purchases', l: 'Purchases, vendors, expenses & profit reports', g: 'Actions' },
   { k: 'warranty', l: 'Warranty & service — material cases, W&S vendors and charges', g: 'Actions' },
-  { k: 'lead_lists', l: 'Settings lists — lead sources, interests, call-ignore reasons & product categories', g: 'Actions' },
   { k: 'leads_all', l: 'See all leads of the brand (not only their own)', g: 'Actions' },
+  { k: 'billing', l: 'Billing menu — open Billing, see customers & bills', g: 'Billing' },
+  { k: 'bl_quote', l: 'Quotations — make & edit', g: 'Billing' },
+  { k: 'bl_invoice', l: 'Tax invoices & credit notes — make & edit', g: 'Billing' },
+  { k: 'bl_proforma', l: 'Proforma invoices — make & edit', g: 'Billing' },
+  { k: 'bl_challan', l: 'Delivery challans — make & edit', g: 'Billing' },
+  { k: 'bl_pay', l: 'Record payments received on invoices', g: 'Billing' },
+  { k: 'bl_products', l: 'Add & edit products and prices', g: 'Billing' },
+  { k: 'stock_edit', l: 'Edit stock by hand — stock in, stock out, set stock', g: 'Billing' },
+  { k: 'bl_reports', l: 'Billing reports — sales, GST, payments, insights', g: 'Billing' },
+  { k: 'purchases', l: 'Purchases & vendors', g: 'Billing' },
+  { k: 'bl_expenses', l: 'Expenses', g: 'Billing' },
+  { k: 'bl_pnl', l: 'Profit & loss report', g: 'Billing' },
+  { k: 'lead_lists', l: 'Lead sources & interests lists', g: 'Settings lists' },
+  { k: 'call_reasons', l: 'Call-ignore reasons list', g: 'Settings lists' },
+  { k: 'bl_categories', l: 'Product & expense categories', g: 'Settings lists' },
   { k: 'att_team', l: 'See team attendance — who came, leave, absent, late', g: 'Attendance & pay' },
-  { k: 'leave_approve', l: 'Approve leave / permission / attendance requests & mark attendance', g: 'Attendance & pay' },
-  { k: 'payroll', l: 'Payroll — staff salaries, advances & salary download', g: 'Attendance & pay' },
+  { k: 'leave_approve', l: 'Approve leave / permission / attendance requests', g: 'Attendance & pay' },
+  { k: 'att_mark', l: 'Mark attendance for staff (present, absent, half day, times)', g: 'Attendance & pay' },
+  { k: 'payroll', l: 'Payroll — staff salaries & salary download', g: 'Attendance & pay' },
+  { k: 'advances', l: 'Give salary advances', g: 'Attendance & pay' },
   { k: 'chat', l: 'Team chat', g: 'Features' }, { k: 'projects', l: 'Projects', g: 'Features' },
   { k: 'voice_assign', l: 'Send voice messages & tasks to other staff', g: 'Features' },
   { k: 'whatsapp', l: 'WhatsApp — see and reply on the Sales & Service numbers', g: 'Features' },
@@ -133,13 +146,13 @@ const PERMS = [
   { k: 'field', l: 'Field visits — check in / out at customer sites with GPS, photos & km travelled', g: 'Features' },
   { k: 'field_team', l: 'See everyone’s field visits, routes & kilometres', g: 'Attendance & pay' },
   { k: 'calls', l: 'Call leads — phone calls longer than the set time come in as leads (Rago Calls Android app)', g: 'Features' },
-  { k: 'delete', l: 'Delete records — leads, customers, service tickets, products, call logs, warranty cases', g: 'Actions' },
 ];
+const BL_SUBS = ['bl_quote', 'bl_invoice', 'bl_proforma', 'bl_challan', 'bl_pay', 'bl_products', 'bl_reports'];
 const TECH_KEYS = ['view_phone', 'view_charges', 'chat', 'projects', 'voice_assign', 'whatsapp', 'field'], STAFF_KEYS = ['chat', 'field'];
 const ALL_KEYS = PERMS.map(p => p.k);
 const DEFAULTS = {
-  Admin: ALL_KEYS.filter(k => !['team', 'payroll', 'delete'].includes(k)),
-  'Sales Admin': ['dashboard', 'customers', 'leads', 'leads_all', 'lead_lists', 'service_create', 'view_charges', 'view_phone', 'customer_edit', 'billing', 'chat', 'projects', 'voice_assign', 'whatsapp', 'field', 'field_team', 'att_team', 'calls'],
+  Admin: ALL_KEYS.filter(k => !['team', 'payroll', 'advances', 'bl_pnl'].includes(k)),
+  'Sales Admin': ['dashboard', 'customers', 'leads', 'leads_all', 'lead_lists', 'service_create', 'view_charges', 'view_phone', 'customer_edit', 'billing', 'bl_quote', 'bl_invoice', 'bl_proforma', 'bl_challan', 'bl_pay', 'chat', 'projects', 'voice_assign', 'whatsapp', 'field', 'field_team', 'att_team', 'calls'],
   Sales: ['dashboard', 'services', 'customers', 'leads', 'service_create', 'view_charges', 'view_phone', 'chat', 'projects', 'voice_assign', 'whatsapp', 'field', 'calls'],
   Technician: ['view_phone', 'chat', 'projects'],
   Staff: ['chat'],
@@ -168,8 +181,8 @@ const unsign = t => {
 const cookies = h => Object.fromEntries((h || '').split(';').map(c => c.trim().split('=')).filter(x => x[0]).map(([k, ...v]) => [k, decodeURIComponent(v.join('='))]));
 const randPw = () => Array.from({ length: 8 }, () => 'abcdefghjkmnpqrstuvwxyz23456789'[crypto.randomInt(31)]).join('');
 const isSuper = u => u.role === SUPER;
-const canDel = u => isSuper(u) || (u.permissions || []).includes('delete');   // Super Admin always; others only when given "Delete records"
-const delNeed = (req, res, next) => canDel(req.user) ? next() : res.status(403).json({ error: 'You don’t have permission to delete. Ask the Super Admin.' });
+const canDel = u => isSuper(u);   // deleting is only for the Super Admin
+const delNeed = (req, res, next) => canDel(req.user) ? next() : res.status(403).json({ error: 'Only the Super Admin can delete.' });
 const isBoss = u => u.role === SUPER || u.role === 'Admin';
 const brQ = req => +req.query.brand || 0;   // branch chosen at the top (X-Branch) or by a screen
 const brUserW = (n, a = 'u') => `(${a}.brand_id=${n} OR ${a}.pay_brand_id=${n} OR (${a}.brand_id IS NULL AND ${a}.pay_brand_id IS NULL AND (EXISTS (SELECT 1 FROM services sx WHERE (sx.technician_id=${a}.id OR sx.helper_id=${a}.id) AND sx.brand_id=${n}) OR NOT EXISTS (SELECT 1 FROM services sx WHERE (sx.technician_id=${a}.id OR sx.helper_id=${a}.id) AND sx.brand_id IS NOT NULL))))`;
@@ -177,7 +190,8 @@ const brUserSQL = (req, alias = 'u') => brQ(req) ? ` AND ${brUserW(brQ(req), ali
 const can = (u, k) => (isSuper(u) && !u._superPerms) || (u.permissions || []).includes(k);   // a client company's Super Admin gets only what its plan includes
 const isTech = u => u.role === 'Technician';
 const need = (...ks) => (req, res, next) => ks.some(k => can(req.user, k)) ? next() : res.status(403).json({ error: 'Not allowed' });
-const approveNeed = (req, res, next) => can(req.user, 'leave_approve') ? next() : res.status(403).json({ error: 'You don’t have permission to approve or mark attendance' });
+const approveNeed = (req, res, next) => can(req.user, 'leave_approve') ? next() : res.status(403).json({ error: 'You don’t have permission to approve requests' });
+const markNeed = (req, res, next) => can(req.user, 'att_mark') ? next() : res.status(403).json({ error: 'You don’t have permission to mark attendance' });
 const payNeed = (req, res, next) => can(req.user, 'payroll') ? next() : res.status(403).json({ error: 'Not allowed' });
 const superOnly = (req, res, next) => isSuper(req.user) ? next() : res.status(403).json({ error: 'Only the Super Admin can delete' });
 const techOnly = (req, res, next) => (isTech(req.user) || isSuper(req.user)) ? next() : res.status(403).json({ error: 'Not allowed' });
@@ -2734,7 +2748,7 @@ app.post('/api/payroll/notify', payNeed, wrap(async (req, res) => {
 }));
 // advances (normal / petrol) — given by Admin staff or Super Admin, deducted from that month's salary
 app.get('/api/advances/people', wrap(async (req, res) => {
-  if (!isBoss(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  if (!can(req.user, 'advances')) return res.status(403).json({ error: 'Not allowed' });
   const all = (await q(`${PSEL} WHERE u.active AND u.role<>$1 ORDER BY u.name`, [SUPER])).rows;
   res.json(all.filter(u => advOK(req.user, u)).map(u => ({ id: u.id, name: u.name, role: u.role, photo_v: u.photo_v, pay_brand: u.pay_brand })));
 }));
@@ -2744,7 +2758,7 @@ app.get('/api/advances', wrap(async (req, res) => {
   res.set('Cache-Control', 'no-store').json(rows.filter(a => a.user_id === req.user.id || isSuper(req.user) || (isBoss(req.user) && (a.given_by_id === req.user.id || advOK(req.user, { id: a.user_id, role: a.role, brand_id: a.brand_id, pay_brand_id: a.pay_brand_id })))));
 }));
 app.post('/api/advances', wrap(async (req, res) => {
-  if (!isBoss(req.user)) return res.status(403).json({ error: 'Only Admin staff or the Super Admin can give advances' });
+  if (!can(req.user, 'advances')) return res.status(403).json({ error: 'You don’t have permission to give advances' });
   const b = req.body || {}, u = (await q(`${PSEL} WHERE u.id=$1 AND u.active`, [+b.user_id])).rows[0];
   if (!u) return res.status(400).json({ error: 'Choose the person' });
   if (!advOK(req.user, u)) return res.status(403).json({ error: 'You can only give advances to your brand’s staff' });
@@ -2957,7 +2971,7 @@ app.get('/api/attendance/md', superOnly, wrap(async (req, res) => {
     totals: { ...tot, hours: +tot.hours.toFixed(1), pct: tot.working ? Math.round(tot.eff / tot.working * 100) : null } });
 }));
 
-app.post('/api/attendance/mark', approveNeed, wrap(async (req, res) => {
+app.post('/api/attendance/mark', markNeed, wrap(async (req, res) => {
   const b = req.body || {}, uid = +b.user_id;
   if (!isDate(b.date)) return res.status(400).json({ error: 'Choose the date' });
   if (b.date > await todayIST()) return res.status(400).json({ error: 'You can’t mark a future date' });
@@ -2993,7 +3007,7 @@ app.get('/api/leave', wrap(async (req, res) => {
   const all = req.query.all && canAtt(req.user), p = [], w = [];
   if (all && brQ(req)) w.push(brUserW(brQ(req)));
   if (!all) { p.push(req.user.id); w.push(`r.user_id=$${p.length}`); }
-  if (['Pending', 'Approved', 'Rejected', 'Cancelled'].includes(req.query.status)) { p.push(req.query.status); w.push(`r.status=$${p.length}`); }
+  if (['Pending', 'Approved', 'Rejected', 'Cancelled'].includes(req.query.status)) { p.push(req.query.status); w.push(req.query.status === 'Pending' ? `(r.status=$${p.length} OR r.cancel_req IS NOT NULL)` : `r.status=$${p.length}`); }
   if (isMonth(req.query.month)) { p.push(req.query.month + '-01'); w.push(`r.to_date>=$${p.length}::date AND r.from_date<($${p.length}::date + interval '1 month')`); }
   res.set('Cache-Control', 'no-store').json((await q(`${LSELR} ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY (r.status='Pending') DESC, r.from_date DESC, r.id DESC LIMIT 300`, p)).rows);
 }));
@@ -3103,10 +3117,27 @@ app.post('/api/leave/:id/decide', approveNeed, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 app.post('/api/leave/:id/cancel', wrap(async (req, res) => {
-  const r = (await q('SELECT * FROM leave_requests WHERE id=$1', [req.params.id])).rows[0];
+  const r = (await q(`${LSELR} WHERE r.id=$1`, [req.params.id])).rows[0];
   if (!r || r.user_id !== req.user.id) return res.status(404).json({ error: 'Not found' });
-  if (r.status !== 'Pending') return res.status(400).json({ error: 'Only a pending request can be cancelled' });
-  await q(`UPDATE leave_requests SET status='Cancelled' WHERE id=$1`, [r.id]); res.json({ ok: true });
+  if (r.status === 'Pending') { await q(`UPDATE leave_requests SET status='Cancelled' WHERE id=$1`, [r.id]); return res.json({ ok: true }); }
+  if (r.status !== 'Approved' || !['Leave', 'Permission', 'WeekOff'].includes(r.kind)) return res.status(400).json({ error: 'This request can’t be cancelled' });
+  if (r.cancel_req) return res.status(400).json({ error: 'You already asked to cancel this — waiting for the Super Admin' });
+  if (r.to_date < await todayIST()) return res.status(400).json({ error: 'This day is already over — ask the Super Admin to change it' });
+  const why = String((req.body || {}).reason || '').trim().slice(0, 300);
+  if (!why) return res.status(400).json({ error: 'Write why you want to cancel it' });
+  await q(`UPDATE leave_requests SET cancel_req=$2, cancel_req_at=now(), cancel_note=NULL WHERE id=$1`, [r.id, why]);
+  const sup = (await q(`SELECT id FROM users WHERE active AND role=$1`, [SUPER])).rows.map(x => x.id);
+  await notifyLink(sup, '🔁 Leave cancel request', `${req.user.name} wants to cancel the approved ${reqWhen(r)} — ${why}`, 'att');
+  res.json({ ok: true, requested: true });
+}));
+app.post('/api/leave/:id/cancel-decide', superOnly, wrap(async (req, res) => {
+  const r = (await q(`${LSELR} WHERE r.id=$1`, [req.params.id])).rows[0];
+  if (!r || !r.cancel_req) return res.status(404).json({ error: 'No cancel request on this' });
+  const ok = !!(req.body || {}).ok, note = String((req.body || {}).note || '').trim().slice(0, 300) || null;
+  if (ok) await q(`UPDATE leave_requests SET status='Cancelled', decided_by=$2, decided_at=now(), admin_note=$3, cancel_req=NULL, cancel_note=$4 WHERE id=$1`, [r.id, req.user.name, 'Cancelled on request' + (note ? ' — ' + note : ''), 'Cancelled: ' + r.cancel_req]);
+  else await q(`UPDATE leave_requests SET cancel_req=NULL, cancel_note=$2 WHERE id=$1`, [r.id, 'Cancel not allowed' + (note ? ' — ' + note : '')]);
+  await notifyLink([r.user_id], ok ? '✅ Leave cancelled' : '❌ Cancel not allowed', ok ? `Your ${reqWhen(r)} is cancelled — please come to work.` : `Your ${reqWhen(r)} stays as it is${note ? ' — ' + note : ''}.`, 'att');
+  res.json({ ok: true });
 }));
 app.delete('/api/leave/:id', superOnly, wrap(async (req, res) => { await q('DELETE FROM leave_requests WHERE id=$1', [req.params.id]); res.json({ ok: true }); }));
 
@@ -3114,6 +3145,23 @@ app.delete('/api/leave/:id', superOnly, wrap(async (req, res) => { await q('DELE
 // =====================================================================
 // ---------- team chat (Skype-style): All-staff group, groups, direct messages ----------
 // =====================================================================
+async function permSplit() {
+  await q(`ALTER TABLE leave_requests ADD COLUMN IF NOT EXISTS cancel_req TEXT; ALTER TABLE leave_requests ADD COLUMN IF NOT EXISTS cancel_req_at TIMESTAMPTZ; ALTER TABLE leave_requests ADD COLUMN IF NOT EXISTS cancel_note TEXT`).catch(() => {});
+  if ((await q(`SELECT 1 FROM settings WHERE k='perm_v86'`)).rows.length) return;
+  const add = (keys, where) => q(`UPDATE users SET permissions = (SELECT ARRAY(SELECT DISTINCT unnest(permissions || $1::text[]))) WHERE ${where}`, [keys]);
+  await add(BL_SUBS, `'billing'=ANY(permissions)`);
+  await add(['bl_expenses', 'bl_pnl'], `'purchases'=ANY(permissions)`);
+  await add(['call_reasons', 'bl_categories'], `'lead_lists'=ANY(permissions)`);
+  await add(['att_mark'], `'leave_approve'=ANY(permissions)`);
+  await add(['advances'], `role='Admin' OR 'payroll'=ANY(permissions)`);
+  await q(`UPDATE users SET permissions = array_remove(permissions,'delete')`);
+  // the saved role defaults (Settings → Roles) get the same new keys
+  const rd = (await q(`SELECT v FROM settings WHERE k='role_defaults'`).catch(() => ({ rows: [] }))).rows[0];
+  if (rd) { try { const o = JSON.parse(rd.v), ex = (l, k, a) => l.includes(k) ? [...new Set([...l, ...a])] : l;
+    for (const r of Object.keys(o)) if (Array.isArray(o[r])) { let l = o[r].filter(k => k !== 'delete'); l = ex(l, 'billing', BL_SUBS); l = ex(l, 'purchases', ['bl_expenses', 'bl_pnl']); l = ex(l, 'lead_lists', ['call_reasons', 'bl_categories']); l = ex(l, 'leave_approve', ['att_mark']); o[r] = l; }
+    await q(`UPDATE settings SET v=$1 WHERE k='role_defaults'`, [JSON.stringify(o)]); ST().ROLE_DEF = o; } catch (e) {} }
+  await q(`INSERT INTO settings(k,v) VALUES('perm_v86','1') ON CONFLICT (k) DO NOTHING`);
+}
 async function permMigrate() {
   if ((await q(`SELECT 1 FROM settings WHERE k='perm_v13'`)).rows.length) return;
   // keep what people could do before: Admin staff (and anyone with the old "attendance" switch) see team attendance and approve; everyone keeps chat & projects
@@ -3132,9 +3180,12 @@ async function loadLeadLists() {
     if (k !== 'call_reasons' && !arr.includes('Other')) arr.push('Other');
   }
 }
-app.put('/api/lead-lists', need('lead_lists'), wrap(async (req, res) => {
+app.put('/api/lead-lists', need('lead_lists', 'call_reasons'), wrap(async (req, res) => {
   const clean = l => [...new Set((Array.isArray(l) ? l : []).map(x => String(x || '').trim().slice(0, 60)).filter(Boolean))].slice(0, 60);
-  const b = req.body || {}, src = clean(b.sources), int = clean(b.interests);
+  const b = req.body || {};
+  if (!can(req.user, 'lead_lists')) { b.sources = ST().LEAD_SOURCES; b.interests = ST().LEAD_INTERESTS; }
+  if (!can(req.user, 'call_reasons')) delete b.call_reasons;
+  const src = clean(b.sources), int = clean(b.interests);
   if (!src.length || !int.length) return res.status(400).json({ error: 'Keep at least one in each list' });
   if (Array.isArray(b.call_reasons)) await q(`INSERT INTO settings(k,v) VALUES('call_reasons',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(clean(b.call_reasons))]);
   await q(`INSERT INTO settings(k,v) VALUES('lead_sources',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [JSON.stringify(src)]);
@@ -3142,7 +3193,7 @@ app.put('/api/lead-lists', need('lead_lists'), wrap(async (req, res) => {
   await loadLeadLists(); res.json({ ok: true, sources: ST().LEAD_SOURCES, interests: ST().LEAD_INTERESTS, call_reasons: ST().CALL_REASONS });
 }));
 async function initChat() {
-  await permMigrate(); await loadLeadLists();
+  await permMigrate(); await permSplit(); await loadLeadLists();
   await q(`
   CREATE TABLE IF NOT EXISTS chats (id SERIAL PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'group', name TEXT, dm_key TEXT UNIQUE, created_by INT,
     created_at TIMESTAMPTZ DEFAULT now(), last_at TIMESTAMPTZ DEFAULT now());
@@ -6105,6 +6156,8 @@ const BL_EXP_CATS = ['Rent', 'Salary', 'Electricity', 'Internet & phone', 'Trave
 const br2 = v => Math.round((Number(v) || 0) * 100) / 100;
 const blNeed = need('billing'), blBuy = need('purchases');
 const blTypeNeed = t => t === 'purchase' ? 'purchases' : 'billing';
+const BL_SUB_OF = { quotation: 'bl_quote', invoice: 'bl_invoice', credit_note: 'bl_invoice', proforma: 'bl_proforma', challan: 'bl_challan' };
+const blCanT = (u, t) => t === 'purchase' ? can(u, 'purchases') : can(u, 'billing') && (!BL_SUB_OF[t] || can(u, BL_SUB_OF[t]));
 
 async function initBL() {
   await q(`
@@ -6244,7 +6297,7 @@ const blExpCats = async () => { let saved = []; try { saved = JSON.parse(((await
   const extra = [...new Set([...(Array.isArray(saved) ? saved : []), ...used])].filter(c => !BL_EXP_CATS.includes(c)).sort((a, b) => a.localeCompare(b));
   const base = BL_EXP_CATS.filter(c => c !== 'Other'); return [...base, ...extra, 'Other']; };
 app.post('/api/bl/exp-categories', need('purchases'), wrap(async (req, res) => {
-  if (!isSuper(req.user) && !can(req.user, 'lead_lists')) return res.status(403).json({ error: 'Only the Super Admin (or staff given “Settings lists”) can add a category' });
+  if (!can(req.user, 'bl_categories')) return res.status(403).json({ error: 'Only the Super Admin (or staff given “Product & expense categories”) can add a category' });
   const name = String((req.body || {}).name || '').trim().slice(0, 60); if (!name) return res.status(400).json({ error: 'Enter the category name' });
   const all = await blExpCats(), ex = all.find(c => c.toLowerCase() === name.toLowerCase());
   if (!ex) { let saved = []; try { saved = JSON.parse(((await q(`SELECT v FROM settings WHERE k='bl_exp_cats'`)).rows[0] || {}).v || '[]'); } catch (e) {}
@@ -6252,7 +6305,7 @@ app.post('/api/bl/exp-categories', need('purchases'), wrap(async (req, res) => {
   res.json({ ok: true, name: ex || name, categories: await blExpCats() });
 }));
 app.post('/api/bl/categories', need('billing', 'purchases'), wrap(async (req, res) => {
-  if (!isSuper(req.user) && !can(req.user, 'lead_lists')) return res.status(403).json({ error: 'Only the Super Admin (or staff given “Settings lists”) can add a category' });
+  if (!can(req.user, 'bl_categories')) return res.status(403).json({ error: 'Only the Super Admin (or staff given “Product & expense categories”) can add a category' });
   const name = String((req.body || {}).name || '').trim().slice(0, 60); if (!name) return res.status(400).json({ error: 'Enter the category name' });
   const all = await blCats(); const ex = all.find(c => c.toLowerCase() === name.toLowerCase());
   if (!ex) { const s = (await q(`SELECT v FROM settings WHERE k='bl_cats'`)).rows[0]; let saved = []; try { saved = JSON.parse(s ? s.v : '[]'); } catch (e) {}
@@ -6296,14 +6349,14 @@ app.get('/api/bl/products', need('billing', 'purchases'), wrap(async (req, res) 
   const tot = (await q(`SELECT COUNT(*)::int n, COUNT(*) FILTER (WHERE kind='product' AND stock<=low_stock AND active)::int low, COALESCE(SUM(CASE WHEN kind='product' AND stock>0 THEN stock*(CASE WHEN purchase_incl THEN purchase_price/(1+tax/100) ELSE purchase_price END) END),0) value FROM bl_products p WHERE active AND ${wb.join(' AND ')}`, pb)).rows[0];
   res.json({ items: rows, totals: tot });
 }));
-app.post('/api/bl/products', blNeed, wrap(async (req, res) => {
+app.post('/api/bl/products', blNeed, need('bl_products'), wrap(async (req, res) => {
   const o = blProdIn(req.body || {}); if (!o.name) return res.status(400).json({ error: 'Enter the product name' });
   if (o.sku && (await q('SELECT 1 FROM bl_products WHERE lower(sku)=lower($1)', [o.sku])).rows.length) return res.status(409).json({ error: 'Another product already has code ' + o.sku });
   const ks = Object.keys(o), r = (await q(`INSERT INTO bl_products(${ks.join(',')}) VALUES(${ks.map((_, i) => '$' + (i + 1)).join(',')}) RETURNING id`, ks.map(k => o[k]))).rows[0];
   const st = +(req.body || {}).opening_stock || 0; if (st) await blStockMove(r.id, st, 'Opening', null, 'Opening stock', req.user.name);
   res.json({ ok: true, id: r.id });
 }));
-app.patch('/api/bl/products/:id', blNeed, wrap(async (req, res) => {
+app.patch('/api/bl/products/:id', blNeed, need('bl_products'), wrap(async (req, res) => {
   const o = blProdIn(req.body || {}); if (o.name === '') return res.status(400).json({ error: 'Enter the product name' });
   if (o.sku && (await q('SELECT 1 FROM bl_products WHERE lower(sku)=lower($1) AND id<>$2', [o.sku, +req.params.id])).rows.length) return res.status(409).json({ error: 'Another product already has code ' + o.sku });
   const ks = Object.keys(o); if (ks.length) await q(`UPDATE bl_products SET ${ks.map((k, i) => `${k}=$${i + 2}`).join(',')}, updated_at=now() WHERE id=$1`, [+req.params.id, ...ks.map(k => o[k])]);
@@ -6495,7 +6548,7 @@ const blScopeDocs = (u, p, w) => { if (u.brand_id && !isSuper(u)) { p.push(u.bra
 const blLoad = async (req, res, id) => {
   const d = (await q(`SELECT d.*, to_char(d.doc_date,'YYYY-MM-DD') doc_date, to_char(d.due_date,'YYYY-MM-DD') due_date, b.name brand FROM bl_docs d LEFT JOIN brands b ON b.id=d.brand_id WHERE d.id=$1`, [id])).rows[0];
   if (!d) { res.status(404).json({ error: 'Document not found' }); return null; }
-  if (!can(req.user, blTypeNeed(d.type))) { res.status(403).json({ error: 'Not allowed' }); return null; }
+  if (!blCanT(req.user, d.type)) { res.status(403).json({ error: `You don’t have permission for ${(BL_TYPES[d.type] || {}).l || 'this document'}` }); return null; }
   if (req.user.brand_id && !isSuper(req.user) && d.brand_id !== req.user.brand_id) { res.status(403).json({ error: 'This belongs to another brand' }); return null; }
   ['sub', 'line_disc', 'tax_total', 'cgst', 'sgst', 'igst', 'charges', 'extra_disc', 'round_off', 'total', 'paid', 'credited'].forEach(k => d[k] = Number(d[k] || 0));
   return d;
@@ -6576,7 +6629,7 @@ const blDocBank = (brand, want, old) => {
 const blSave = async (req, res, old) => {
   const b = req.body || {}, type = old ? old.type : b.type;
   if (!BL_TYPES[type]) return res.status(400).json({ error: 'Unknown document type' });
-  if (!can(req.user, blTypeNeed(type))) return res.status(403).json({ error: 'Not allowed' });
+  if (!blCanT(req.user, type)) return res.status(403).json({ error: `You don’t have permission for ${(BL_TYPES[type] || {}).l || 'this document'}` });
   if (old && old.status === 'Cancelled') return res.status(400).json({ error: 'This document is cancelled' });
   const brandId = old ? old.brand_id : (blUserBrand(req.user, b.brand_id) || await blDefBrand(req.user));
   const brand = await blBrand(brandId); if (!brand) return res.status(400).json({ error: 'Choose the brand' });
@@ -6654,7 +6707,7 @@ app.post('/api/bl/docs', need('billing', 'purchases'), wrap((req, res) => blSave
 app.put('/api/bl/docs/:id', need('billing', 'purchases'), wrap(async (req, res) => { const d = await blLoad(req, res, +req.params.id); if (d) await blSave(req, res, d); }));
 app.get('/api/bl/docs', need('billing', 'purchases'), wrap(async (req, res) => {
   const p = [], w = [], Q = req.query, add = (sql, v) => { p.push(v); w.push(sql.replace('?', '$' + p.length)); };
-  const types = String(Q.type || '').split(',').filter(t => BL_TYPES[t] && can(req.user, blTypeNeed(t)));
+  const types = String(Q.type || '').split(',').filter(t => BL_TYPES[t] && blCanT(req.user, t));
   if (!types.length) return res.json({ items: [], totals: {} });
   add('d.type=ANY(?)', types); blScopeDocs(req.user, p, w);
   if (Q.brand) add('d.brand_id=?', +Q.brand);
@@ -6723,6 +6776,7 @@ app.delete('/api/bl/docs/:id', need('billing', 'purchases'), wrap(async (req, re
 app.post('/api/bl/docs/:id/payments', need('billing', 'purchases'), wrap(async (req, res) => {
   const d = await blLoad(req, res, +req.params.id); if (!d) return;
   if (!['invoice', 'purchase'].includes(d.type)) return res.status(400).json({ error: 'Payments are recorded on invoices and purchases' });
+  if (d.type === 'invoice' && !can(req.user, 'bl_pay')) return res.status(403).json({ error: 'You don’t have permission to record payments' });
   if (d.status === 'Cancelled') return res.status(400).json({ error: 'This document is cancelled' });
   if (d.status === 'Draft') return res.status(400).json({ error: 'Save this draft first' });
   const b = req.body || {}, amt = br2(+b.amount || 0), due = br2(d.total - d.paid - d.credited);
@@ -6838,7 +6892,7 @@ app.get('/d/:token', wrap(async (req, res) => {     // the link sent to the cust
 }));
 
 // ---------- expenses ----------
-app.get('/api/bl/expenses', blBuy, wrap(async (req, res) => {
+app.get('/api/bl/expenses', need('bl_expenses'), wrap(async (req, res) => {
   const p = [], w = ['true'], add = (s, v) => { p.push(v); w.push(s.replace('?', '$' + p.length)); };
   if (req.user.brand_id && !isSuper(req.user)) add('e.brand_id=?', req.user.brand_id);
   else if (+req.query.brand) add('e.brand_id=?', +req.query.brand);
@@ -6847,7 +6901,7 @@ app.get('/api/bl/expenses', blBuy, wrap(async (req, res) => {
   const items = (await q(`SELECT e.*, to_char(e.exp_date,'YYYY-MM-DD') exp_date, b.name brand FROM bl_expenses e LEFT JOIN brands b ON b.id=e.brand_id WHERE ${w.join(' AND ')} ORDER BY e.exp_date DESC, e.id DESC LIMIT 500`, p)).rows;
   res.json({ items, total: br2(items.reduce((t, e) => t + Number(e.amount), 0)) });
 }));
-app.post('/api/bl/expenses', blBuy, wrap(async (req, res) => {
+app.post('/api/bl/expenses', need('bl_expenses'), wrap(async (req, res) => {
   const b = req.body || {}, amt = br2(+b.amount || 0); if (amt <= 0) return res.status(400).json({ error: 'Enter the amount' });
   await q('ALTER TABLE bl_expenses ADD COLUMN IF NOT EXISTS account TEXT').catch(() => {});
   const r = (await q(`INSERT INTO bl_expenses(brand_id,category,amount,tax,exp_date,mode,paid_to,note,by_name) VALUES($1,$2,$3,$4,COALESCE($5::date,CURRENT_DATE),$6,$7,$8,$9) RETURNING id`,
@@ -6855,7 +6909,7 @@ app.post('/api/bl/expenses', blBuy, wrap(async (req, res) => {
   if (ST().BANKS.includes(b.account)) await q('UPDATE bl_expenses SET account=$2 WHERE id=$1', [r.id, b.account]);
   res.json({ ok: true, id: r.id });
 }));
-app.delete('/api/bl/expenses/:id', blBuy, wrap(async (req, res) => { await q('DELETE FROM bl_expenses WHERE id=$1', [+req.params.id]); res.json({ ok: true }); }));
+app.delete('/api/bl/expenses/:id', superOnly, wrap(async (req, res) => { await q('DELETE FROM bl_expenses WHERE id=$1', [+req.params.id]); res.json({ ok: true }); }));
 
 // ---------- dashboard & reports ----------
 const blRange = Q => { const t = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10); return { from: /^\d{4}-\d{2}-\d{2}$/.test(Q.from) ? Q.from : t.slice(0, 8) + '01', to: /^\d{4}-\d{2}-\d{2}$/.test(Q.to) ? Q.to : t }; };
@@ -6863,7 +6917,7 @@ const blBrandW = (u, Q, p, alias = 'd') => { const b = u.brand_id && !isSuper(u)
 app.get('/api/bl/counts', need('billing', 'purchases'), wrap(async (req, res) => {
   const u = req.user, out = {}, p = [], w = [`d.status NOT IN ('Cancelled','Draft')`]; blScopeDocs(u, p, w);
   if (req.query.brand) { p.push(+req.query.brand); w.push(`d.brand_id=$${p.length}`); }
-  for (const r of (await q(`SELECT d.type, COUNT(*)::int n FROM bl_docs d WHERE ${w.join(' AND ')} GROUP BY d.type`, p)).rows) if (can(u, blTypeNeed(r.type))) out[r.type] = r.n;
+  for (const r of (await q(`SELECT d.type, COUNT(*)::int n FROM bl_docs d WHERE ${w.join(' AND ')} GROUP BY d.type`, p)).rows) if (blCanT(u, r.type)) out[r.type] = r.n;
   const pb = [], wb = ['true']; blProdBrand(u, req.query, pb, wb);
   out.products = (await q(`SELECT COUNT(*)::int n FROM bl_products p WHERE active AND ${wb.join(' AND ')}`, pb)).rows[0].n;
   out.inventory = (await q(`SELECT COUNT(*)::int n FROM bl_products p WHERE active AND kind='product' AND ${wb.join(' AND ')}`, pb)).rows[0].n;
@@ -7005,6 +7059,9 @@ app.get('/api/bl/reports/:kind', need('billing', 'purchases'), wrap(async (req, 
   const { from, to } = blRange(req.query), k = req.params.kind, p = [from, to], bw = blBrandW(req.user, req.query, p);
   const buyK = ['purchases', 'expenses', 'pnl', 'gst_purchase', 'vendors'];
   if (buyK.includes(k) && !can(req.user, 'purchases')) return res.status(403).json({ error: 'Not allowed' });
+  if (k === 'pnl' && !can(req.user, 'bl_pnl')) return res.status(403).json({ error: 'You don’t have permission for the profit & loss report' });
+  if (k === 'expenses' && !can(req.user, 'bl_expenses')) return res.status(403).json({ error: 'You don’t have permission for expenses' });
+  if (!buyK.includes(k) && !can(req.user, 'bl_reports')) return res.status(403).json({ error: 'You don’t have permission for billing reports' });
   let cols, rows;
   if (k === 'sales' || k === 'purchases') {
     cols = [['doc_date', 'Date'], ['no', 'No'], ['party', k === 'sales' ? 'Customer' : 'Vendor'], ['gstin', 'GSTIN'], ['sub', 'Taxable', 'n'], ['cgst', 'CGST', 'n'], ['sgst', 'SGST', 'n'], ['igst', 'IGST', 'n'], ['total', 'Total', 'n'], ['paid', 'Paid', 'n'], ['due', 'Due', 'n'], ['status', 'Status']];
@@ -7214,7 +7271,7 @@ async function initV29() {
   CREATE INDEX IF NOT EXISTS idx_mail_lead ON mail_log(lead_id); CREATE INDEX IF NOT EXISTS idx_mail_cust ON mail_log(customer_id);`);
 }
 // one-time: give products a branch in bulk (empty = shared by all branches)
-app.post('/api/bl/products/brand', blNeed, wrap(async (req, res) => {
+app.post('/api/bl/products/brand', blNeed, need('bl_products'), wrap(async (req, res) => {
   const b = req.body || {}, bid = +b.brand_id || null, ids = (Array.isArray(b.ids) ? b.ids : []).map(Number).filter(Boolean);
   if (bid && !(await q('SELECT 1 FROM brands WHERE id=$1', [bid])).rows.length) return res.status(404).json({ error: 'Branch not found' });
   let r;
@@ -7754,10 +7811,10 @@ const BRANCH_LIMIT = +process.env.BRANCH_LIMIT || 1;   // branches a company may
 const PRICE_ATT = +process.env.PRICE_ATTENDANCE || 100;   // Attendance & Payroll above the free 5 users
 const PRICE_MODULE = +process.env.PRICE_MODULE || 199, PRICE_ALL = +process.env.PRICE_ALL || 499, FREE_USERS = +process.env.FREE_USERS || 5, TRIAL_DAYS = +process.env.TRIAL_DAYS || 7, TRIAL_SEATS = +process.env.TRIAL_SEATS || 50;
 const MODULES = [
-  { k: 'leads', l: 'Leads & CRM', d: 'Leads, follow-ups, call leads, projects', perms: ['leads', 'leads_all', 'lead_lists', 'calls', 'projects'] },
+  { k: 'leads', l: 'Leads & CRM', d: 'Leads, follow-ups, call leads, projects', perms: ['leads', 'leads_all', 'lead_lists', 'call_reasons', 'calls', 'projects'] },
   { k: 'service', l: 'Service desk', d: 'Service tickets, technicians, payments, warranty & service', perms: ['services', 'service_create', 'service_assign', 'service_edit', 'payments', 'pay_overview', 'view_charges', 'types', 'warranty'] },
-  { k: 'billing', l: 'Billing & Inventory', d: 'Quotations, GST invoices, stock, purchases, reports', perms: ['billing', 'purchases'] },
-  { k: 'attendance', l: 'Attendance & Payroll', d: 'Check-in, leave, permission, salary slips', perms: ['att_team', 'leave_approve', 'payroll'] },
+  { k: 'billing', l: 'Billing & Inventory', d: 'Quotations, GST invoices, stock, purchases, reports', perms: ['billing', 'bl_quote', 'bl_invoice', 'bl_proforma', 'bl_challan', 'bl_pay', 'bl_products', 'bl_reports', 'stock_edit', 'purchases', 'bl_expenses', 'bl_pnl', 'bl_categories'] },
+  { k: 'attendance', l: 'Attendance & Payroll', d: 'Check-in, leave, permission, salary slips', perms: ['att_team', 'leave_approve', 'att_mark', 'payroll', 'advances'] },
   { k: 'field', l: 'Field Sales', d: 'Site check-in with GPS and photos, km & allowance', perms: ['field', 'field_team'] },
   { k: 'whatsapp', l: 'WhatsApp & Mail', d: 'WhatsApp numbers, each user’s own email — add-on, coming soon', perms: ['whatsapp'], addon: true },
 ];
@@ -8077,6 +8134,7 @@ app.post('/api/console/reminders/run', ownerOnly, wrap(async (req, res) => { awa
 app.post('/api/console/payment/:oid/resend', ownerOnly, wrap(async (req, res) => { await P('UPDATE platform.payments SET mailed_at=NULL WHERE order_id=$1', [String(req.params.oid)]); const r = await payMail(String(req.params.oid)); res.json(r || { sent: false }); }));
 // ---------- delete my account (required by Google Play and the App Store) ----------
 app.post('/api/me/delete', wrap(async (req, res) => {
+  if (!isSuper(req.user)) return res.status(403).json({ error: 'Ask the Super Admin to remove your account' });
   const b = req.body || {}, u = (await q('SELECT * FROM users WHERE id=$1', [req.user.id])).rows[0];
   if (!u || !verify(String(b.password || ''), u.password_hash)) return res.status(400).json({ error: 'Wrong password' });
   const off = 'gz=; Path=/; HttpOnly; Max-Age=0';
