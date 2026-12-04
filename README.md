@@ -567,6 +567,13 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 90 — Google review link sent with every service report
+
+- When the service report is sent on WhatsApp (from Rago, automatically after the customer replies, or "Send from my phone instead"), the message now ends with that branch's Google review link:
+  "⭐ Happy with our service? Please share your review on Google: https://g.page/r/…/review"
+- The link is the one saved for that brand in **Billing → Settings → Service report → Google review link**.
+- The online service report also shows the **⭐ Review us on Google** button for every customer (unless the Super Admin marked "Don't ask" on that service).
+
 ## Version 89 — Pay later: no GST or service-charge questions
 
 - When the engineer picks **🕒 Pay later**, the app no longer asks **Regular · GST / Bill of Supply** or the **service charge** — the office fixes the amount later. Just tap Finish.

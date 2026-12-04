@@ -2426,7 +2426,7 @@ ${sv.billing_type === 'Paid' ? `<tr><td>Received</td><td>${R(paidNow)}</td></tr>
 ${fb ? `<div class="fb"><div><small>Rating for ${E(coName || 'the company')}</small>${star(sv.rating_co)}</div><div><small>Rating for the engineer</small>${star(sv.rating_eng)}</div><div><small>Service was</small><b style="color:${sv.rating_svc === 'Bad' ? '#b3261e' : '#0f7b3f'}">${sv.rating_svc === 'Bad' ? '👎 Bad' : sv.rating_svc === 'Good' ? '👍 Good' : '—'}</b></div></div>` : ''}
 <div class="sig"><div class="s">${img(S.SignTech)}<b>Engineer · ${E((S.SignTech || {}).caption || s.technician || '')}</b></div><div class="s">${img(S.SignCust)}<b>Customer · ${E((S.SignCust || {}).caption || s.customer || '')}</b></div></div>
 <div class="auth"><div class="cmp"><small>📞 Complaint or feedback?</small>${E(R2.text || 'For any complaint or feedback about this service, call us anytime.')}${(R2.phone || br.phone) ? `<a href="tel:${E(String(R2.phone || br.phone).replace(/[^\d+]/g, ''))}"><b class="ph">📞 ${E(R2.phone || br.phone)}</b></a>` : ''}</div><div class="a"><div class="im">${sealImg}${signImg}</div><b>For ${E(coName)}</b>${br.sign_name ? `<small>${E(br.sign_name)}</small><br>` : ''}<small>Authorised signatory</small></div></div>
-${sv.review_ok && R2.review_url ? `<div class="foot">Happy with our service? Please share your review.<div class="np"><a class="gr" href="${E(R2.review_url)}" target="_blank" rel="noopener">⭐ Review us on Google</a></div></div>` : ''}
+${sv.review_ok !== false && R2.review_url ? `<div class="foot">Happy with our service? Please share your review.<div class="np"><a class="gr" href="${E(R2.review_url)}" target="_blank" rel="noopener">⭐ Review us on Google</a></div></div>` : ''}
 <div class="np" style="text-align:center"><button class="btn" onclick="print()">🖨 Print / Save PDF</button></div></div></body></html>`;
 }
 // ---------- 🏦 Accounts: closing balance of every cash / bank account + one timeline of money in and out ----------
@@ -5111,7 +5111,8 @@ async function svcRepCtx(req, res) {   // → { s, n, t, link } or answers the e
   const base = String(process.env.PUBLIC_URL || `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`).replace(/\/$/, '');
   return { s, sv, n, t, base, link: `${base}/sr/${sv.rep_token}` };
 }
-const svcRepText = (s, link) => `Hello ${s.customer || ''}, thank you for choosing ${s.brand || 'us'}. Your service report for ticket #${s.ticket_no} is ready:\n${link}`;
+const svcRepText = (s, link, rv) => `Hello ${s.customer || ''}, thank you for choosing ${s.brand || 'us'}. Your service report for ticket #${s.ticket_no} is ready:\n${link}` + (rv ? `\n\n⭐ Happy with our service? Please share your review on Google:\n${rv}` : '');
+const svcRevUrl = async s => { try { return svcRepFor(await svcRepCfg(), s.brand_id).review_url || ''; } catch (e) { return ''; } };
 async function svcRepSendText(n, t, text, by) {
   const r = await graph(`/${n.phone_id}/messages`, { method: 'POST', token: n.token, json: { messaging_product: 'whatsapp', recipient_type: 'individual', to: t.wa_phone, type: 'text', text: { body: text, preview_url: true } } });
   const wid = r.messages && r.messages[0] && r.messages[0].id;
@@ -5123,7 +5124,7 @@ app.get('/api/services/:id/wa-report', wrap(async (req, res) => {
   const x = await svcRepCtx(req, res); if (!x) return;
   let templates = [], terr = null;
   if (x.n.waba_id) { try { templates = (await waBrandTpl(await waTplOf(x.n.waba_id, x.n.token), x.n)).filter(i => i.status === 'APPROVED' && (!i.media_header || i.img)); } catch (e) { terr = e.message; } }
-  res.set('Cache-Control', 'no-store').json({ line: x.n.key, lines: req._waLines || [], number: x.n.label || x.n.number || x.n.key, phone: '+' + x.t.wa_phone, open: waOpen(x.t), link: x.link, text: svcRepText(x.s, x.link),
+  res.set('Cache-Control', 'no-store').json({ line: x.n.key, lines: req._waLines || [], number: x.n.label || x.n.number || x.n.key, phone: '+' + x.t.wa_phone, open: waOpen(x.t), link: x.link, text: svcRepText(x.s, x.link, await svcRevUrl(x.s)), review_url: await svcRevUrl(x.s),
     waiting: x.sv.rep_wait_thread === x.t.id && !x.sv.rep_sent_at, sent_at: x.sv.rep_sent_at, templates, templates_error: terr, customer: x.s.customer, ticket: x.s.ticket_no, brand: x.s.brand });
 }));
 app.post('/api/services/:id/wa-report', wrap(async (req, res) => {
@@ -5131,7 +5132,7 @@ app.post('/api/services/:id/wa-report', wrap(async (req, res) => {
   const b = req.body || {}, { s, n, t } = x;
   try {
     if (waOpen(t) && !b.template) {   // customer wrote in the last 24 hours → the report link goes at once
-      await svcRepSendText(n, t, svcRepText(s, x.link), req.user);
+      await svcRepSendText(n, t, svcRepText(s, x.link, await svcRevUrl(s)), req.user);
       await q('UPDATE services SET rep_sent_at=now(), rep_wait_thread=NULL WHERE id=$1', [s.id]);
       await log(s.id, req.user.name, `🟢 Service report sent on WhatsApp to +${t.wa_phone}`);
       return res.json({ ok: true, sent: 'report' });
@@ -5157,7 +5158,7 @@ async function svcRepAuto(n, t) {   // the customer replied to the template → 
   const L = (await q(`${SELECT} WHERE s.rep_wait_thread=$1 AND s.rep_sent_at IS NULL`, [t.id])).rows;
   for (const s of L) {
     const sv = (await q('SELECT rep_token, rep_base FROM services WHERE id=$1', [s.id])).rows[0];
-    await svcRepSendText(n, t, svcRepText(s, `${sv.rep_base}/sr/${sv.rep_token}`), null);
+    await svcRepSendText(n, t, svcRepText(s, `${sv.rep_base}/sr/${sv.rep_token}`, await svcRevUrl(s)), null);
     await q('UPDATE services SET rep_sent_at=now(), rep_wait_thread=NULL WHERE id=$1', [s.id]);
     await log(s.id, 'WhatsApp', `🟢 Customer replied — service report sent to +${t.wa_phone}`);
   }
