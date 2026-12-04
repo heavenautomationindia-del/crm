@@ -567,6 +567,16 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 83 — Past visits: tap to see everything
+
+- Customer history on a ticket is now a timeline. Tap any earlier visit → a pop-up with ticket times (created, assigned, started, finished, resolved), engineer / helper, customer rating, problem, work done, material used (qty), all photos (tap to zoom), voice notes, files and photos from the ticket chat, signatures, chat messages, the full timeline and the full service report.
+- Seen by admins and by the engineer / helper allocated to a ticket of that customer — only through that ticket. Other engineers cannot open it.
+
+## Version 82 — Leave "already have a request" made clear
+
+- If a leave clashes with one you already sent, the message now shows which one (type, full or half day, when sent, reason) with **Cancel that one & send this** and **Just cancel that one** buttons.
+- Sending the same request twice (double tap / slow network) no longer shows an error — it says it is already sent.
+
 ## Version 81 — Half-day leave, material Issues, new service report, customer history
 
 - **Half-day leave** — choose Full day / First half / Second half. Counts as 0.5 leave in attendance, salary and the staff report.

@@ -1114,7 +1114,7 @@ app.get('/api/services/:id', wrap(async (req, res) => {
     q('SELECT id,stage,caption,uploaded_by,created_at FROM service_photos WHERE service_id=$1 ORDER BY id', [s.id])]);
   let previous = [];
   try {   // this customer's earlier tickets with what was done and when
-    previous = (await q(`SELECT s2.id,s2.ticket_no,s2.status,s2.service_type,s2.request_details,s2.submitted_on,s2.resolved_on,s2.completion_note,t.name technician FROM services s2 LEFT JOIN users t ON t.id=s2.technician_id WHERE s2.customer_id=$1 AND s2.id<>$2 ORDER BY s2.submitted_on DESC LIMIT 15`, [s.customer_id, s.id])).rows;
+    previous = (await q(`SELECT s2.id,s2.ticket_no,s2.status,s2.service_type,s2.request_details,s2.submitted_on,s2.resolved_on,s2.completion_note,t.name technician,(SELECT COUNT(*)::int FROM service_photos x WHERE x.service_id=s2.id AND x.stage NOT LIKE 'Sign%') photos_n FROM services s2 LEFT JOIN users t ON t.id=s2.technician_id WHERE s2.customer_id=$1 AND s2.id<>$2 ORDER BY s2.submitted_on DESC LIMIT 15`, [s.customer_id, s.id])).rows;
     if (previous.length) {
       const by = {}; (await q('SELECT service_id,done_by,done_on,changes FROM service_history WHERE service_id=ANY($1) ORDER BY id', [previous.map(p => p.id)])).rows.forEach(h => (by[h.service_id] = by[h.service_id] || []).push(h));
       previous.forEach(p => { p.history = (by[p.id] || []).slice(-12); });
@@ -2299,7 +2299,51 @@ app.get('/api/services/:id/workbill', wrap(async (req, res) => {
   const s = await mine(req, res); if (!s) return;
   res.set('Content-Type', 'text/html; charset=utf-8').send(await workBillHTML(s));
 }));
-// an earlier ticket of the same customer, opened from the ticket being worked on (engineer allocated to this customer)
+// an earlier ticket of the same customer, opened from the ticket being worked on (engineer allocated to this customer, or admin)
+async function prevOK(req, res) {
+  const s = await mine(req, res); if (!s) return null;
+  const p = (await q(`${SELECT} WHERE s.id=$1`, [+req.params.pid])).rows[0];
+  if (!p || !s.customer_id || p.customer_id !== s.customer_id || p.id === s.id) { res.status(404).json({ error: 'Not found' }); return null; }
+  return { s, p };
+}
+app.get('/api/services/:id/prev/:pid', wrap(async (req, res) => {
+  const x = await prevOK(req, res); if (!x) return; const p = x.p;
+  await matInit().catch(() => {});
+  const [hist, ph, vo, mt] = await Promise.all([
+    q('SELECT done_by, done_on, changes FROM service_history WHERE service_id=$1 ORDER BY id', [p.id]),
+    q('SELECT id, stage, caption, uploaded_by, created_at FROM service_photos WHERE service_id=$1 ORDER BY id', [p.id]),
+    q('SELECT id, user_name, role, duration, created_at FROM service_voice WHERE service_id=$1 ORDER BY id', [p.id]).catch(() => ({ rows: [] })),
+    q(`SELECT name, unit, COALESCE(used, issued-returned) qty FROM svc_materials WHERE service_id=$1 AND status<>'rejected' AND COALESCE(used, issued-returned)>0 ORDER BY id`, [p.id]).catch(() => ({ rows: [] }))]);
+  const files = (await q(`SELECT m.id, m.kind, m.body, m.mime, m.fname, m.fsize, m.duration, m.user_name, m.created_at FROM chat_messages m JOIN chats c ON c.id=m.chat_id
+      WHERE c.service_id=$1 AND NOT m.deleted AND m.kind IN ('image','file','voice') AND m.data IS NOT NULL ORDER BY m.id`, [p.id]).catch(() => ({ rows: [] }))).rows;
+  const notes = (await q(`SELECT m.body, m.user_name, m.created_at FROM chat_messages m JOIN chats c ON c.id=m.chat_id
+      WHERE c.service_id=$1 AND NOT m.deleted AND m.kind='text' AND COALESCE(m.body,'')<>'' ORDER BY m.id DESC LIMIT 60`, [p.id]).catch(() => ({ rows: [] }))).rows.reverse();
+  const pick = ['id', 'ticket_no', 'status', 'service_type', 'kind', 'visit_type', 'request_details', 'completion_note', 'submitted_on', 'assigned_on', 'work_started_on', 'work_done_on', 'resolved_on',
+    'technician', 'helper', 'created_by_name', 'customer', 'customer_company', 'phone', 'address', 'brand', 'bill_no', 'bill_kind', 'rating_co', 'rating_eng', 'rating_svc'];
+  res.set('Cache-Control', 'no-store').json({ ...Object.fromEntries(pick.map(k => [k, p[k] ?? null])), history: hist.rows, photos: ph.rows, voices: vo.rows,
+    materials: mt.rows.map(m => ({ ...m, qty: +m.qty })), files, notes, report: ['Resolved', 'Awaiting Payment', 'Billing'].includes(p.status) });
+}));
+app.get('/api/services/:id/prev/:pid/photo/:fid', wrap(async (req, res) => {
+  const x = await prevOK(req, res); if (!x) return;
+  const r = (await q('SELECT mime, data FROM service_photos WHERE id=$1 AND service_id=$2', [+req.params.fid, x.p.id])).rows[0]; if (!r) return res.status(404).end();
+  res.set({ 'Content-Type': r.mime, 'Cache-Control': 'private, max-age=86400' }).send(r.data);
+}));
+app.get('/api/services/:id/prev/:pid/voice/:fid', wrap(async (req, res) => {
+  const x = await prevOK(req, res); if (!x) return;
+  const v = (await q('SELECT audio, mime FROM service_voice WHERE id=$1 AND service_id=$2', [+req.params.fid, x.p.id])).rows[0]; if (!v) return res.status(404).end();
+  const buf = v.audio, total = buf.length, range = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
+  res.set({ 'Content-Type': v.mime || 'audio/webm', 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=86400' });
+  if (range) { const st = range[1] ? +range[1] : 0, en = range[2] ? Math.min(+range[2], total - 1) : total - 1; res.status(206).set('Content-Range', `bytes ${st}-${en}/${total}`).send(buf.subarray(st, en + 1)); } else res.send(buf);
+}));
+app.get('/api/services/:id/prev/:pid/file/:fid', wrap(async (req, res) => {
+  const x = await prevOK(req, res); if (!x) return;
+  const m = (await q(`SELECT m.data, m.mime, m.fname FROM chat_messages m JOIN chats c ON c.id=m.chat_id WHERE m.id=$1 AND c.service_id=$2 AND NOT m.deleted`, [+req.params.fid, x.p.id])).rows[0];
+  if (!m || !m.data) return res.status(404).end();
+  const buf = m.data, total = buf.length, range = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
+  res.set({ 'Content-Type': m.mime || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=604800', 'X-Content-Type-Options': 'nosniff' });
+  if (req.query.dl) res.set('Content-Disposition', `attachment; filename="${String(m.fname || 'file').replace(/[^\w.\- ]/g, '_')}"`);
+  if (range) { const st = range[1] ? +range[1] : 0, en = range[2] ? Math.min(+range[2], total - 1) : total - 1; res.status(206).set('Content-Range', `bytes ${st}-${en}/${total}`).send(buf.subarray(st, en + 1)); } else res.send(buf);
+}));
 app.get('/api/services/:id/prev/:pid/report', wrap(async (req, res) => {
   const s = await mine(req, res); if (!s) return;
   const p = (await q(`${SELECT} WHERE s.id=$1`, [+req.params.pid])).rows[0];
@@ -2986,9 +3030,15 @@ app.post('/api/leave', wrap(async (req, res) => {
     if ((await q(`SELECT 1 FROM leave_requests WHERE user_id=$1 AND kind='WeekOff' AND status IN ('Pending','Approved') AND from_date BETWEEN $2 AND $3`, [req.user.id, dAdd(from, -((wday(from) + 6) % 7)), dAdd(from, 6 - ((wday(from) + 6) % 7))])).rows.length)
       return res.status(409).json({ error: 'You already changed your week off for that week' });
   } else { lt = LEAVE_TYPES.includes(b.leave_type) ? b.leave_type : 'Casual Leave'; session = halfLv; }
-  const clash = (await q(`SELECT kind, session, to_char(from_date,'DD Mon') f FROM leave_requests WHERE user_id=$1 AND status IN ('Pending','Approved') AND from_date<=$3 AND to_date>=$2
+  const clash = (await q(`SELECT id, kind, session, status, leave_type, reason, from_date::text fd, to_date::text td, created_at, to_char(from_date,'DD Mon') f, to_char(to_date,'DD Mon') t FROM leave_requests WHERE user_id=$1 AND status IN ('Pending','Approved') AND from_date<=$3 AND to_date>=$2
     AND $4<>'WeekOff' AND kind<>'WeekOff' AND (CASE WHEN $4='Attendance' THEN kind='Attendance' AND status='Pending' ELSE kind<>'Attendance' AND (((kind='Leave' OR $4='Leave') AND NOT (kind='Leave' AND $4='Leave' AND session IS NOT NULL AND $5::text IS NOT NULL AND session<>$5 AND session LIKE '%half')) OR session=$5) END) LIMIT 1`, [req.user.id, from, to, kind, session])).rows[0];
-  if (clash) return res.status(409).json({ error: `You already have a ${clash.kind.toLowerCase()}${clash.session ? ' (' + clash.session + ')' : ''} request on ${clash.f}` });
+  if (clash) {
+    // the same request sent twice (double tap / slow network) → it is already saved, nothing to do
+    if (clash.status === 'Pending' && clash.kind === kind && clash.fd === from && clash.td === to && (clash.session || null) === (session || null)) return res.json({ id: clash.id, ok: true, existed: true });
+    const what = `${clash.kind === 'Leave' ? (clash.leave_type || 'leave') : clash.kind.toLowerCase()}${clash.session ? ' (' + clash.session + ')' : clash.kind === 'Leave' ? ' (full day)' : ''}`;
+    return res.status(409).json({ error: `You already have a ${clash.status.toLowerCase()} ${what} request for ${clash.f}${clash.td !== clash.fd ? ' – ' + clash.t : ''}`,
+      clash: { id: clash.id, status: clash.status, kind: clash.kind, what, from: clash.fd, to: clash.td, reason: clash.reason, created_at: clash.created_at, can_cancel: clash.status === 'Pending' } });
+  }
   const r = await q(`INSERT INTO leave_requests(user_id,kind,leave_type,session,from_date,to_date,from_time,to_time,reason,lat,lng,distance,customer_id,place,accuracy) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
     [req.user.id, kind, lt, session, from, to, ft, tt, reason, lat, lng, dist, custId, place, acc]);
   const cname = custId ? (await q('SELECT name FROM customers WHERE id=$1', [custId])).rows[0].name : place;
