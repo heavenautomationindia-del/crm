@@ -567,6 +567,13 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 87 — Notification taps always open the right screen
+
+- **Tapping a notification always opens the app** — on the phone and on the website. If the app is closed it opens; if it is open in the background it comes to the front; if it is still loading, the tap waits until it is ready instead of being lost.
+- **Goes to the exact place** — a slow screen (for example the dashboard still loading) can no longer paint over the screen the notification opened. Service → the job popup, leads → the lead, chats → the chat, leave → Attendance → Requests, payroll, calls, etc.
+- Fixed wrong destinations: "Material lost / missing" now opens **Issues** (it used to open Attendance); a leave cancel request opens the Super Admin's **Requests** tab; unknown links open your home screen instead of Attendance.
+- New service worker (rago-v87) — phones pick it up automatically the next time the app is opened.
+
 ## Version 86 — Every permission separate, leave cancel request, delete only for Super Admin
 
 - **Permissions one by one** — when creating a user nothing is ticked; tick only what they need (or "Tick the usual set for this role"). Bundled permissions are split:

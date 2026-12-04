@@ -2793,7 +2793,7 @@ const approvers = async () => (await q(`SELECT id FROM users WHERE active AND (r
 const notifyLink = async (ids, title, body, link) => {
   for (const id of [...new Set(ids)].filter(Boolean)) {
     await q('INSERT INTO notifications(user_id,title,body,link) VALUES($1,$2,$3,$4)', [id, title, body, link]);
-    pushTo(id, title, body, null, { url: '/?att=' + link, att: link, tag: 'gz-att-' + Date.now() }).catch(() => {});
+    pushTo(id, title, body, null, { url: '/?att=' + encodeURIComponent(link || ''), att: link, tag: 'gz-att-' + Date.now() }).catch(() => {});
   }
 };
 const hrs = (a, b) => a && b ? Math.max(0, (new Date(b) - new Date(a)) / 36e5) : 0;
@@ -3127,7 +3127,7 @@ app.post('/api/leave/:id/cancel', wrap(async (req, res) => {
   if (!why) return res.status(400).json({ error: 'Write why you want to cancel it' });
   await q(`UPDATE leave_requests SET cancel_req=$2, cancel_req_at=now(), cancel_note=NULL WHERE id=$1`, [r.id, why]);
   const sup = (await q(`SELECT id FROM users WHERE active AND role=$1`, [SUPER])).rows.map(x => x.id);
-  await notifyLink(sup, '🔁 Leave cancel request', `${req.user.name} wants to cancel the approved ${reqWhen(r)} — ${why}`, 'att');
+  await notifyLink(sup, '🔁 Leave cancel request', `${req.user.name} wants to cancel the approved ${reqWhen(r)} — ${why}`, 'leave');
   res.json({ ok: true, requested: true });
 }));
 app.post('/api/leave/:id/cancel-decide', superOnly, wrap(async (req, res) => {
