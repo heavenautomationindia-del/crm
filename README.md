@@ -567,6 +567,16 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 85 — Complaint / feedback box on every service report
+
+- Every service report now shows a **"📞 Complaint or feedback?"** box on the left, beside the seal, with your message and a tap-to-call number. It always shows — if no number is set, the branch phone is used.
+- Edit it any time in **Billing → Settings → 🧾 Service report — complaint / feedback box** (or Settings → Service report): one message and number for all branches, or a different one per branch.
+- The bottom of the report now only shows the Google review button (after the Super Admin approves the rating).
+
+## Version 84 — Half-day leave shown to admins
+
+- Leave requests, approvals, "Coming up" and "On leave today" now show **½ day** with **First half / Second half** (full-day leaves say "full day"), so the admin and Super Admin see exactly what was applied.
+
 ## Version 83 — Past visits: tap to see everything
 
 - Customer history on a ticket is now a timeline. Tap any earlier visit → a pop-up with ticket times (created, assigned, started, finished, resolved), engineer / helper, customer rating, problem, work done, material used (qty), all photos (tap to zoom), voice notes, files and photos from the ticket chat, signatures, chat messages, the full timeline and the full service report.
