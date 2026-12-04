@@ -567,6 +567,15 @@ iPhone: keep using Safari → Share → Add to Home Screen. Call leads are not p
   - **Pause / Activate** (a paused company cannot log in).
 - Next steps: modules + free plan (Attendance free up to 5 users), then signup with Razorpay.
 
+## Version 89 — Pay later: no GST or service-charge questions
+
+- When the engineer picks **🕒 Pay later**, the app no longer asks **Regular · GST / Bill of Supply** or the **service charge** — the office fixes the amount later. Just tap Finish.
+- If the engineer still wants the customer to sign a bill right now (Sign & make bill), the app asks for the bill type at that moment only.
+
+## Version 88 — Past visit popup: long issue list no longer cut off
+
+- In the **Past visit** popup, a long list of issues (e.g. "Camera Issue, Automation Issue, Intercom Issue, …") now wraps onto the next lines instead of running off the right edge — on computer and phone.
+
 ## Version 87 — Notification taps always open the right screen
 
 - **Tapping a notification always opens the app** — on the phone and on the website. If the app is closed it opens; if it is open in the background it comes to the front; if it is still loading, the tap waits until it is ready instead of being lost.
