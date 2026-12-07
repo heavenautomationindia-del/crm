@@ -1145,3 +1145,16 @@ Nothing else changed — all features work as before.
   - **Play Store version** `com.ragoinfotech.crm` (AAB file): no call-log permission, newest Android target (15), screen fits the new edge-to-edge Android.
   - **Website version** `com.ragoinfotech.calls` (APK, inside this zip at `public/app/rago-calls.apk`): everything including Call leads.
 - **Fast start with many companies:** the server opens straight away and updates other companies' tables in the background, only when the table design changed (and also on a company's first request after an update).
+
+## Version 33 — Missed calls in Call leads
+- **Call leads → 📵 Missed — call back** tab lists missed and rejected calls from the tracked SIM, whatever the call length. The number on the tab counts calls nobody has called back yet.
+- Each missed call shows how many times that number missed you, with **📞 Call**, **✓ Called back** (marks every missed call from that number) and **＋ Add to leads**.
+- A later call of the set length with that number marks the missed call as called back automatically. A missed call from an existing lead is also written in the lead's history.
+- The phone gets a "📵 Missed calls — tap to call back" notification.
+- **⚙ Call settings** has a new **Missed calls** switch (on by default).
+- The Call leads report and print-out show missed calls and how many weren't called back. "Calls" and talk time count answered calls only, and so does the Staff report.
+- **Needs the Android app update:** app version 4.0 skips missed calls on the phone, so it never sends them. The app must send call-log types 3 (missed) and 5 (rejected) whatever their length, with `direction: "missed"` / `"rejected"` (or the raw `type`). The server already accepts them.
+
+## Version 33.1 — iPhone chat typing fix
+- Team chat (and WhatsApp chat) on iPhone: the chat screen no longer jumps up and down while typing. It now follows the visible screen area above the keyboard, both its top and its height, and the page behind it can't scroll.
+- The message box grows smoothly line by line instead of resizing on every key.

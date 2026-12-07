@@ -3641,7 +3641,7 @@ async function awardsFor(from, to) {
     { k: 'services', e: '🔧', t: 'Most services done', who: 'Service engineers', w: top(await one(`SELECT technician_id uid, COUNT(*)::int v FROM services WHERE technician_id IS NOT NULL AND status IN ('Resolved','Awaiting Payment') AND ${D('COALESCE(work_done_on,resolved_on)')} GROUP BY 1`, P), n('job')) },
     { k: 'leads', e: '🎯', t: 'Most leads added', who: 'Sales', w: top(await one(`SELECT created_by uid, COUNT(*)::int v FROM leads WHERE ${D('created_at')} GROUP BY 1`, P), n('lead')) },
     { k: 'quotes', e: '📝', t: 'Most quotations', who: 'Sales & Admin', w: top(await one(`SELECT created_by uid, COUNT(*)::int v FROM bl_docs WHERE type='quotation' AND status NOT IN ('Draft','Cancelled') AND doc_date BETWEEN $1 AND $2 GROUP BY 1`, P), n('quotation')) },
-    { k: 'calls', e: '📞', t: 'Most calls', who: 'Sales', w: top(await one(`SELECT user_id uid, COUNT(*)::int v FROM calls WHERE ${D('started_at')} GROUP BY 1`, P), n('call')) },
+    { k: 'calls', e: '📞', t: 'Most calls', who: 'Sales', w: top(await one(`SELECT user_id uid, COUNT(*)::int v FROM calls WHERE direction<>'missed' AND ${D('started_at')} GROUP BY 1`, P), n('call')) },
     { k: 'follow', e: '💬', t: 'Most lead follow-ups', who: 'Sales & Admin', w: top(await one(`SELECT by_name nm, COUNT(*)::int v FROM lead_activity WHERE ${D('created_at')} GROUP BY 1`, P), n('follow-up')) },
     { k: 'visits', e: '📍', t: 'Most site visits', who: 'Field', w: top(await one(`SELECT user_id uid, COUNT(*)::int v FROM fv_visits WHERE day BETWEEN $1 AND $2 GROUP BY 1`, P), n('visit')) },
     { k: 'att', e: '⏰', t: single ? 'Early birds (first to check in)' : 'Best attendance (days present)', who: 'Everyone', w: top(att, single ? () => '' : n('day')).map(x => single ? { ...x, label: 'in at ' + (attT[x.id] || '') } : x) },
@@ -6089,7 +6089,7 @@ app.get('/api/staff-report', wrap(async (req, res) => {
   const wch = by(await one(`SELECT handler_id uid, COUNT(*)::int n, COUNT(*) FILTER (WHERE status IN ('Ready','Converted','Closed'))::int done FROM wc_cases WHERE handler_id IS NOT NULL AND ${bw('updated_at')}${bq('brand_id')} GROUP BY 1`, [from, to]));
   const docs = by(await one(`SELECT created_by uid, COUNT(*) FILTER (WHERE type='quotation')::int quotes, COALESCE(SUM(total) FILTER (WHERE type='quotation'),0)::float quote_amt,
     COUNT(*) FILTER (WHERE type='invoice')::int invoices, COALESCE(SUM(total) FILTER (WHERE type='invoice'),0)::float invoice_amt FROM bl_docs WHERE status NOT IN ('Draft','Cancelled') AND doc_date BETWEEN $1 AND $2${bq('brand_id')} GROUP BY 1`, [from, to]));
-  const calls = by(await one(`SELECT user_id uid, COUNT(*)::int n, COALESCE(SUM(duration),0)::int secs, COUNT(*) FILTER (WHERE status='accepted')::int leads FROM calls WHERE ${bw('started_at')}${bq('brand_id')} GROUP BY 1`, [from, to]));
+  const calls = by(await one(`SELECT user_id uid, COUNT(*) FILTER (WHERE direction<>'missed')::int n, COUNT(*) FILTER (WHERE direction='missed')::int missed, COALESCE(SUM(duration),0)::int secs, COUNT(*) FILTER (WHERE status='accepted')::int leads FROM calls WHERE ${bw('started_at')}${bq('brand_id')} GROUP BY 1`, [from, to]));
   const svc = by(await one(`SELECT technician_id uid, COUNT(*) FILTER (WHERE status IN ('Resolved','Awaiting Payment'))::int done, COUNT(*) FILTER (WHERE status NOT IN ('Resolved','Awaiting Payment','Cancelled'))::int open FROM services WHERE technician_id IS NOT NULL${bq('brand_id')} AND (${bw('COALESCE(work_done_on,submitted_on)')} OR status NOT IN ('Resolved','Awaiting Payment','Cancelled')) GROUP BY 1`, [from, to]));
   const svcNew = by(await one(`SELECT u.id uid, COUNT(*)::int n FROM service_history h JOIN users u ON u.name=h.done_by WHERE (h.changes ILIKE 'Ticket created%' OR h.changes ILIKE 'Job created%' OR h.changes ILIKE 'Created from%') AND ${bw('h.created_at')} GROUP BY 1`, [from, to]));
   const att = {};
@@ -6125,7 +6125,7 @@ app.get('/api/staff-report/:id/detail', wrap(async (req, res) => {   // one pers
     ...await one(`SELECT to_char(p.pay_date,'YYYY-MM-DD') date, p.amount::float, COALESCE(p.mode,'Cash') mode, d.no || ' · ' || COALESCE(d.party->>'company',d.party->>'name','') what FROM bl_payments p JOIN bl_docs d ON d.id=p.doc_id WHERE d.type<>'purchase' AND COALESCE(p.note,'')<>'From the service ticket' AND p.by_name=$1 AND p.pay_date BETWEEN $2 AND $3`, [u.name, from, to])].sort((a, b) => a.date < b.date ? -1 : 1);
   let AR = { present: 0, late: 0, absent: 0, leave: 0, days: [] }; try { AR = await attRange(u, from, to); } catch (e) {}
   const att = AR.days.slice().reverse();
-  const calls = (await one(`SELECT COUNT(*)::int n, COALESCE(SUM(duration),0)::int secs FROM calls WHERE user_id=$1 AND ${bw('started_at')}`, [u.id, from, to]))[0] || { n: 0, secs: 0 };
+  const calls = (await one(`SELECT COUNT(*) FILTER (WHERE direction<>'missed')::int n, COALESCE(SUM(duration),0)::int secs FROM calls WHERE user_id=$1 AND ${bw('started_at')}`, [u.id, from, to]))[0] || { n: 0, secs: 0 };
   const leads = (await one(`SELECT COUNT(*)::int n, COUNT(*) FILTER (WHERE stage='Closed Won')::int won FROM leads WHERE created_by=$1 AND ${bw('created_at')}`, [u.id, from, to]))[0] || { n: 0, won: 0 };
   const follow = (await one(`SELECT COUNT(*)::int n FROM lead_activity WHERE by_name=$1 AND ${bw('created_at')}`, [u.name, from, to]))[0] || { n: 0 };
   const field = []; for (const d of await one(`SELECT DISTINCT to_char(day,'YYYY-MM-DD') d FROM fv_visits WHERE user_id=$1 AND day BETWEEN $2 AND $3 ORDER BY 1 LIMIT 62`, [u.id, from, to])) { try { const x = await fvDay(u.id, d.d); field.push({ day: d.d, visits: x.visits.length, km: x.km, manual_km: x.manual_km, km_flag: x.km_flag, petrol: x.petrol, fares: x.fares, amount: x.amount }); } catch (e) {} }
@@ -6146,7 +6146,7 @@ app.get('/api/staff-report/:id/history', wrap(async (req, res) => {   // one per
     ...(await one(`SELECT created_at at, 'lead' k, 'New lead · ' || name || COALESCE(' · ' || phone,'') t FROM leads WHERE created_by=$1 AND ${bw('created_at')}`, [u.id, from, to])),
     ...(await one(`SELECT created_at at, 'follow' k, text t FROM lead_activity WHERE by_name=$1 AND ${bw('created_at')}`, [u.name, from, to].map((x, i) => i ? x : u.name))),
     ...(await one(`SELECT created_at at, type k, initcap(replace(type,'_',' ')) || ' ' || COALESCE(no,'') || ' · ' || COALESCE(party->>'company',party->>'name','') || ' · ₹' || total t FROM bl_docs WHERE created_by=$1 AND status NOT IN ('Draft','Cancelled') AND doc_date BETWEEN $2 AND $3`, [u.id, from, to])),
-    ...(await one(`SELECT started_at at, 'call' k, '📞 ' || COALESCE(direction,'Call') || ' · ' || COALESCE(contact,phone) || ' · ' || (duration/60) || ' min ' || (duration%60) || ' s' t FROM calls WHERE user_id=$1 AND ${bw('started_at')}`, [u.id, from, to])),
+    ...(await one(`SELECT started_at at, 'call' k, CASE WHEN direction='missed' THEN '📵 Missed call · ' || COALESCE(contact,phone) || CASE WHEN called_back_at IS NOT NULL THEN ' · called back' ELSE '' END ELSE '📞 ' || COALESCE(direction,'Call') || ' · ' || COALESCE(contact,phone) || ' · ' || (duration/60) || ' min ' || (duration%60) || ' s' END t FROM calls WHERE user_id=$1 AND ${bw('started_at')}`, [u.id, from, to])),
     ...(await one(`SELECT h.created_at at, 'service' k, 'Ticket #' || s.ticket_no || ' · ' || h.changes t FROM service_history h JOIN services s ON s.id=h.service_id WHERE h.done_by=$1 AND ${bw('h.created_at')}`, [u.name, from, to].map((x, i) => i ? x : u.name))),
     ...(await one(`SELECT in_at at, 'visit' k, '📍 Visit · ' || COALESCE(cust_company,cust_name,'site') || CASE WHEN travel_mode='bus' THEN ' · 🚌 bus ₹' || COALESCE(fare,0) ELSE '' END || COALESCE(' · ' || outcome,'') t FROM fv_visits WHERE user_id=$1 AND day BETWEEN $2 AND $3`, [u.id, from, to])),
     ...(await one(`SELECT COALESCE(check_in, day::timestamptz) at, 'att' k, '🕘 ' || status || COALESCE(' · in ' || to_char(check_in AT TIME ZONE '${TZ}','HH12:MI AM'),'') || COALESCE(' · out ' || to_char(check_out AT TIME ZONE '${TZ}','HH12:MI AM'),'') t FROM attendance WHERE user_id=$1 AND day BETWEEN $2 AND $3`, [u.id, from, to])),
@@ -7381,7 +7381,7 @@ app.post('/api/wc/:id/transport', wrap(async (req, res) => {
 }));
 
 // ---------- call leads (Rago Calls Android app) ----------
-const callCfg = async () => Object.assign({ min_sec: 300, incoming: true, outgoing: true }, (await q(`SELECT v FROM settings WHERE k='call_cfg'`)).rows.map(r => { try { return JSON.parse(r.v); } catch (e) { return {}; } })[0] || {});
+const callCfg = async () => Object.assign({ min_sec: 300, incoming: true, outgoing: true, missed: true }, (await q(`SELECT v FROM settings WHERE k='call_cfg'`)).rows.map(r => { try { return JSON.parse(r.v); } catch (e) { return {}; } })[0] || {});
 const callAdmin = u => isSuper(u) || u.role === 'Admin';
 const callSee = (u, p) => { if (isSuper(u)) return 'true'; if (callAdmin(u) || can(u, 'leads_all')) { if (!u.brand_id) return 'true'; p.push(u.brand_id); return `c.brand_id=$${p.length}`; } p.push(u.id); return `c.user_id=$${p.length}`; };
 app.post('/api/calls/device-login', wrap(async (req, res) => {    // the phone app signs in once with the CRM username + password
@@ -7420,32 +7420,39 @@ app.post('/api/calls/device/sim', wrap(async (req, res) => {
 app.post('/api/calls/device/sync', wrap(async (req, res) => {    // calls from the chosen SIM; only those of the set length or longer are kept
   const b = req.body || {}, cfg = await callCfg(), u = req.user, list = (Array.isArray(b.calls) ? b.calls : []).slice(0, 500);
   await q('UPDATE call_devices SET last_seen=now() WHERE id=$1', [u.device_id]);
-  let added = 0, onLead = 0, skipped = 0, short = 0, dup = 0, off = 0, bad = 0;
+  let added = 0, onLead = 0, skipped = 0, short = 0, dup = 0, off = 0, bad = 0, missed = 0;
   for (const c of list) {
     const ph = String(c.phone || '').replace(/[^\d+]/g, '').slice(0, 20), dg = digits(ph), dur = Math.max(0, Math.round(+c.duration || 0)), at = new Date(c.started_at);
-    const dir = ['incoming', 'outgoing'].includes(c.direction) ? c.direction : 'incoming';
+    // missed: the app sends direction 'missed' / 'rejected', or the Android call-log type (3 missed, 5 rejected, 6 blocked)
+    const miss = ['missed', 'rejected'].includes(c.direction) || [3, 5, 6].includes(+c.type);
+    const dir = miss ? 'missed' : (['incoming', 'outgoing'].includes(c.direction) ? c.direction : +c.type === 2 ? 'outgoing' : 'incoming');
     if (dg.length < 7 || isNaN(at)) { skipped++; bad++; continue; }
-    if (dur < cfg.min_sec) { skipped++; short++; continue; }
-    if ((dir === 'incoming' && !cfg.incoming) || (dir === 'outgoing' && !cfg.outgoing)) { skipped++; off++; continue; }
+    if (miss ? !cfg.missed : (dir === 'incoming' && !cfg.incoming) || (dir === 'outgoing' && !cfg.outgoing)) { skipped++; off++; continue; }
+    if (!miss && dur < cfg.min_sec) { skipped++; short++; continue; }
     const lead = (await q(`SELECT id FROM leads WHERE right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=$1 ${u.brand_id ? 'AND brand_id=$2' : ''} ORDER BY id DESC LIMIT 1`, u.brand_id ? [dg.slice(-10), u.brand_id] : [dg.slice(-10)])).rows[0];
     const r = await q(`INSERT INTO calls(user_id,user_name,brand_id,device_id,phone,contact,direction,duration,sim_label,started_at,status,lead_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (user_id,phone,started_at) DO NOTHING RETURNING id`,
-      [u.id, u.name, u.brand_id || null, u.device_id, ph, String(c.name || '').slice(0, 120) || null, dir, dur, String(b.sim_label || c.sim || '').slice(0, 60) || null, at, lead ? 'existing' : 'pending', lead ? lead.id : null]);
+      [u.id, u.name, u.brand_id || null, u.device_id, ph, String(c.name || '').slice(0, 120) || null, dir, miss ? 0 : dur, String(b.sim_label || c.sim || '').slice(0, 60) || null, at, miss ? 'missed' : lead ? 'existing' : 'pending', lead ? lead.id : null]);
     if (!r.rows.length) { skipped++; dup++; continue; }
+    if (miss) { missed++; if (lead) await leadLog(lead.id, u.name, `📵 Missed call from ${ph}`); continue; }
+    // a real call with this number after a missed call = called back
+    await q(`UPDATE calls SET called_back_at=$3, called_back_by=$4 WHERE user_id=$1 AND direction='missed' AND called_back_at IS NULL AND right(regexp_replace(phone,'\\D','','g'),10)=$2 AND started_at<$3`, [u.id, dg.slice(-10), at, u.name]);
     if (lead) { onLead++; await leadLog(lead.id, u.name, `📞 ${dir === 'outgoing' ? 'Called' : 'Call from'} ${ph} · ${Math.floor(dur / 60)} min ${dur % 60} s`); await q('UPDATE leads SET last_contact=now() WHERE id=$1', [lead.id]); }
     else added++;
   }
+  if (missed) notifyLink([u.id], '📵 Missed calls', `${missed} missed call${missed > 1 ? 's' : ''} — tap to call back`, 'calls').catch(() => {});
   if (added) notifyLink([u.id], 'New call leads', `${added} call${added > 1 ? 's' : ''} of ${Math.round(cfg.min_sec / 60)}+ min waiting — tap to add to Leads`, 'calls').catch(() => {});
   // what this sync did — shown under the phone so the office can see it really syncs (and why calls are not listed)
-  const stats = { read: list.length, added, on_lead: onLead, short, dup, off, bad, min_sec: cfg.min_sec };
+  const stats = { read: list.length, added, on_lead: onLead, missed, short, dup, off, bad, min_sec: cfg.min_sec };
   await q('UPDATE call_devices SET last_sync=now(), sync_stats=$2 WHERE id=$1', [u.device_id, JSON.stringify(stats)]).catch(() => {});
-  res.json({ ok: true, added, on_lead: onLead, skipped, short, dup, min_sec: cfg.min_sec });
+  res.json({ ok: true, added, on_lead: onLead, missed, skipped, short, dup, min_sec: cfg.min_sec });
 }));
 app.get('/api/calls', need('calls'), wrap(async (req, res) => {
-  const p = [], st = ['pending', 'accepted', 'ignored', 'existing', 'ignore_req'].includes(req.query.status) ? req.query.status : 'pending';
+  const p = [], st = ['pending', 'missed', 'accepted', 'ignored', 'existing', 'ignore_req'].includes(req.query.status) ? req.query.status : 'pending';
   let sc = callSee(req.user, p); if (+req.query.user) { p.push(+req.query.user); sc += ` AND c.user_id=$${p.length}`; } if (brQ(req)) sc += ` AND c.brand_id=${brQ(req)}`;
   const p2 = p.slice(), sc2 = sc; p.push(st);
-  const items = (await q(`SELECT c.*, l.name lead_name FROM calls c LEFT JOIN leads l ON l.id=c.lead_id WHERE ${sc} AND c.status=$${p.length} ORDER BY c.started_at DESC LIMIT 300`, p)).rows;
+  const items = (await q(`SELECT c.*, l.name lead_name${st === 'missed' ? `, (SELECT COUNT(*)::int FROM calls m WHERE m.user_id=c.user_id AND m.status='missed' AND m.called_back_at IS NULL AND right(regexp_replace(m.phone,'\\D','','g'),10)=right(regexp_replace(c.phone,'\\D','','g'),10)) times` : ''} FROM calls c LEFT JOIN leads l ON l.id=c.lead_id WHERE ${sc} AND c.status=$${p.length} ORDER BY ${st === 'missed' ? '(c.called_back_at IS NOT NULL), ' : ''}c.started_at DESC LIMIT 300`, p)).rows;
   const cnt = (await q(`SELECT status, COUNT(*)::int n FROM calls c WHERE ${sc2} GROUP BY status`, p2)).rows.reduce((o, r) => (o[r.status] = r.n, o), {});
+  cnt.missed_open = (await q(`SELECT COUNT(*)::int n FROM calls c WHERE ${sc2} AND c.status='missed' AND c.called_back_at IS NULL`, p2)).rows[0].n;
   const p4 = [], sc4 = callSee(req.user, p4);
   const staff = sc4 === `c.user_id=$1` ? [] : (await q(`SELECT DISTINCT c.user_id id, c.user_name name FROM calls c WHERE ${sc4} ORDER BY 2`, p4)).rows;
   const p3 = [req.user.id], devs = (await q(`SELECT id, name, sim_label, sim_slot, last_seen, last_sync, sync_stats, created_at FROM call_devices WHERE user_id=$1 AND active ORDER BY id DESC`, p3)).rows;
@@ -7458,17 +7465,25 @@ app.post('/api/calls/:id/accept', need('calls'), wrap(async (req, res) => {
   o.source = 'Call'; o.assigned_to = c.user_id;
   const ex = (await q(`SELECT id, name FROM leads WHERE right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=$1 ${c.brand_id ? 'AND brand_id=$2' : ''} LIMIT 1`, c.brand_id ? [digits(c.phone).slice(-10), c.brand_id] : [digits(c.phone).slice(-10)])).rows[0];
   const id = ex ? ex.id : await insLead(o, req.user.id, c.brand_id || await leadBrand(req.user));
-  await leadLog(id, req.user.name, ex ? `📞 Call ${c.phone} (${Math.round(c.duration / 60)} min) linked` : `Lead created from a ${Math.round(c.duration / 60)} min call (${c.direction}) on ${c.sim_label || 'phone'}`);
-  await q(`UPDATE calls SET status='accepted', lead_id=$2, decided_by=$3, decided_at=now() WHERE id=$1`, [c.id, id, req.user.name]);
+  await leadLog(id, req.user.name, c.direction === 'missed' ? (ex ? `📵 Missed call ${c.phone} linked` : `Lead created from a missed call on ${c.sim_label || 'phone'}`) : ex ? `📞 Call ${c.phone} (${Math.round(c.duration / 60)} min) linked` : `Lead created from a ${Math.round(c.duration / 60)} min call (${c.direction}) on ${c.sim_label || 'phone'}`);
+  await q(`UPDATE calls SET status='accepted', lead_id=$2, decided_by=$3, decided_at=now(), called_back_at=CASE WHEN direction='missed' THEN COALESCE(called_back_at, now()) END, called_back_by=CASE WHEN direction='missed' THEN COALESCE(called_back_by, $3) END WHERE id=$1`, [c.id, id, req.user.name]);
   if (c.user_id !== req.user.id && !ex) notify([c.user_id], 'Call added to leads', `${o.name} (${c.phone})`, null).catch(() => {});
   res.json({ ok: true, lead_id: id, existing: !!ex });
+}));
+// missed call: mark as called back (or undo) — all missed calls from that number on that phone together
+app.post('/api/calls/:id/callback', need('calls'), wrap(async (req, res) => {
+  const c = await callGet(req, res); if (!c) return; if (c.direction !== 'missed') return res.status(400).json({ error: 'This is not a missed call' });
+  const undo = !!(req.body || {}).undo;
+  const r = undo ? await q(`UPDATE calls SET called_back_at=NULL, called_back_by=NULL WHERE id=$1`, [c.id])
+    : await q(`UPDATE calls SET called_back_at=now(), called_back_by=$3 WHERE user_id=$1 AND right(regexp_replace(phone,'\\D','','g'),10)=$2 AND direction='missed' AND status='missed' AND called_back_at IS NULL`, [c.user_id, digits(c.phone).slice(-10), req.user.name]);
+  res.json({ ok: true, n: r.rowCount });
 }));
 // an unknown number can't simply be ignored: the reason goes to the Super Admin, who approves (→ ignored) or sends it back (→ waiting)
 app.post('/api/calls/:id/ignore', need('calls'), wrap(async (req, res) => {
   const c = await callGet(req, res); if (!c) return; const b = req.body || {};
   if (b.undo) { if (c.status === 'ignored' && !isSuper(req.user)) return res.status(403).json({ error: 'Only the Super Admin can bring back an approved ignore' });
     await q(`UPDATE calls SET status='pending', decided_by=$2, decided_at=now() WHERE id=$1`, [c.id, req.user.name]); return res.json({ ok: true }); }
-  if (c.status !== 'pending') return res.status(400).json({ error: 'This call is already ' + (c.status === 'ignore_req' ? 'waiting for approval' : c.status) });
+  if (c.status !== 'pending' && c.status !== 'missed') return res.status(400).json({ error: 'This call is already ' + (c.status === 'ignore_req' ? 'waiting for approval' : c.status) });
   if (String(c.contact || '').trim()) {   // a number saved on the phone — staff know who it is, no reason needed
     await q(`UPDATE calls SET status='ignored', ignore_reason=$2, ignore_by=$3, decided_by=$3, decided_at=now() WHERE id=$1`, [c.id, String(b.reason || '').trim().slice(0, 300) || 'Saved contact', req.user.name]);
     return res.json({ ok: true, status: 'ignored' });
@@ -7486,13 +7501,13 @@ app.get('/api/calls/report', need('calls'), wrap(async (req, res) => {
   const p = [from, to]; let sc = callSee(req.user, p); if (brQ(req)) sc += ` AND c.brand_id=${brQ(req)}`;
   if (+req.query.user) { p.push(+req.query.user); sc += ` AND c.user_id=$${p.length}`; }
   const W = `${sc} AND (c.started_at AT TIME ZONE '${TZ}')::date BETWEEN $1 AND $2`;
-  const agg = `COUNT(*)::int calls, COALESCE(SUM(c.duration),0)::int secs, COUNT(*) FILTER (WHERE c.direction='incoming')::int incoming, COUNT(*) FILTER (WHERE c.direction='outgoing')::int outgoing,
+  const agg = `COUNT(*) FILTER (WHERE c.direction<>'missed')::int calls, COALESCE(SUM(c.duration),0)::int secs, COUNT(*) FILTER (WHERE c.direction='missed')::int missed, COUNT(*) FILTER (WHERE c.direction='missed' AND c.called_back_at IS NOT NULL)::int missed_back, COUNT(*) FILTER (WHERE c.direction='incoming')::int incoming, COUNT(*) FILTER (WHERE c.direction='outgoing')::int outgoing,
     COUNT(*) FILTER (WHERE c.status='accepted')::int accepted, COUNT(*) FILTER (WHERE c.status='existing')::int existing, COUNT(*) FILTER (WHERE c.status='ignored')::int ignored,
     COUNT(*) FILTER (WHERE c.status='ignore_req')::int ignore_req, COUNT(*) FILTER (WHERE c.status='pending')::int pending`;
   const rows = (await q(`SELECT c.user_id id, MAX(c.user_name) name, ${agg} FROM calls c WHERE ${W} GROUP BY c.user_id ORDER BY calls DESC`, p)).rows;
   const tot = (await q(`SELECT ${agg} FROM calls c WHERE ${W}`, p)).rows[0];
-  const days = (await q(`SELECT to_char((c.started_at AT TIME ZONE '${TZ}')::date,'YYYY-MM-DD') d, COUNT(*)::int calls, COUNT(*) FILTER (WHERE c.status='accepted')::int accepted FROM calls c WHERE ${W} GROUP BY 1 ORDER BY 1`, p)).rows;
-  const list = +req.query.user ? (await q(`SELECT c.id, c.phone, c.contact, c.direction, c.duration, c.status, c.started_at, c.ignore_reason, c.decided_by, l.name lead_name FROM calls c LEFT JOIN leads l ON l.id=c.lead_id WHERE ${W} ORDER BY c.started_at DESC LIMIT 1000`, p)).rows : undefined;
+  const days = (await q(`SELECT to_char((c.started_at AT TIME ZONE '${TZ}')::date,'YYYY-MM-DD') d, COUNT(*) FILTER (WHERE c.direction<>'missed')::int calls, COUNT(*) FILTER (WHERE c.direction='missed')::int missed, COUNT(*) FILTER (WHERE c.status='accepted')::int accepted FROM calls c WHERE ${W} GROUP BY 1 ORDER BY 1`, p)).rows;
+  const list = +req.query.user ? (await q(`SELECT c.id, c.phone, c.contact, c.direction, c.duration, c.status, c.started_at, c.ignore_reason, c.decided_by, c.called_back_at, l.name lead_name FROM calls c LEFT JOIN leads l ON l.id=c.lead_id WHERE ${W} ORDER BY c.started_at DESC LIMIT 1000`, p)).rows : undefined;
   res.set('Cache-Control', 'no-store').json({ from, to, rows, totals: tot, days, list });
 }));
 app.post('/api/calls/:id/ignore-decide', need('calls'), wrap(async (req, res) => {
@@ -7505,7 +7520,7 @@ app.post('/api/calls/:id/ignore-decide', need('calls'), wrap(async (req, res) =>
 }));
 app.post('/api/calls/settings', wrap(async (req, res) => {
   if (!isSuper(req.user) && req.user.role !== 'Admin') return res.status(403).json({ error: 'Only the Super Admin or Admin can change this' });
-  const b = req.body || {}, v = { min_sec: Math.max(10, Math.min(3600, Math.round((+b.min_min || 5) * 60))), incoming: b.incoming !== false, outgoing: b.outgoing !== false };
+  const b = req.body || {}, v = { min_sec: Math.max(10, Math.min(3600, Math.round((+b.min_min || 5) * 60))), incoming: b.incoming !== false, outgoing: b.outgoing !== false, missed: b.missed !== false };
   await q(`INSERT INTO settings(k,v) VALUES('call_cfg',$1) ON CONFLICT (k) DO UPDATE SET v=excluded.v`, [JSON.stringify(v)]); res.json({ ok: true, cfg: v });
 }));
 app.delete('/api/calls/:id', need('calls'), (req, res, next) => res.status(403).json({ error: 'Calls can’t be deleted — use Ignore (the Super Admin approves)' }), delNeed, wrap(async (req, res) => {
@@ -7515,7 +7530,7 @@ app.delete('/api/calls/:id', need('calls'), (req, res, next) => res.status(403).
 app.post('/api/calls/delete', need('calls'), (req, res, next) => res.status(403).json({ error: 'Calls can’t be deleted — use Ignore (the Super Admin approves)' }), delNeed, wrap(async (req, res) => {    // many at once (e.g. all ignored)
   const p = [], sc = callSee(req.user, p), b = req.body || {};
   if (Array.isArray(b.ids)) { p.push(b.ids.map(Number).filter(Boolean).slice(0, 1000)); const r = await q(`DELETE FROM calls c WHERE c.id=ANY($${p.length}::int[]) AND ${sc}`, p); return res.json({ ok: true, n: r.rowCount }); }
-  if (['ignored', 'accepted', 'existing'].includes(b.status)) { p.push(b.status); const r = await q(`DELETE FROM calls c WHERE c.status=$${p.length} AND ${sc}`, p); return res.json({ ok: true, n: r.rowCount }); }
+  if (['ignored', 'accepted', 'existing', 'missed'].includes(b.status)) { p.push(b.status); const r = await q(`DELETE FROM calls c WHERE c.status=$${p.length} AND ${sc}`, p); return res.json({ ok: true, n: r.rowCount }); }
   res.status(400).json({ error: 'Choose what to delete' });
 }));
 app.delete('/api/wc/:id(\\d+)', delNeed, wrap(async (req, res) => {
@@ -7729,6 +7744,9 @@ const smtpTry = async (c, email, pass) => {
   return { err: last, net: true };
 };
 async function initV32b() { await q(`ALTER TABLE user_mail ADD COLUMN IF NOT EXISTS smtp_ok BOOLEAN DEFAULT true`); }
+// missed calls in the call log: kept whatever their length, until someone calls back
+async function initV33() { await q(`ALTER TABLE calls ADD COLUMN IF NOT EXISTS called_back_at TIMESTAMPTZ; ALTER TABLE calls ADD COLUMN IF NOT EXISTS called_back_by TEXT;
+  CREATE INDEX IF NOT EXISTS idx_calls_missed ON calls(user_id, phone) WHERE direction='missed'`); }
 const BREVO = () => (process.env.BREVO_URL || 'https://api.brevo.com').replace(/\/$/, '');
 const mailRelay = async () => { const r = (await q(`SELECT v FROM settings WHERE k='mail_relay'`)).rows[0]; if (!r) return null; try { const v = JSON.parse(r.v); return v && v.key_enc ? { provider: 'brevo', key: await mailDec(v.key_enc), tail: v.tail } : null; } catch (e) { return null; } };
 const relaySend = async (relay, msg) => {
@@ -7757,7 +7775,7 @@ const coOfLogin = async username => {
   const r = (await P('SELECT company_id FROM platform.logins WHERE username=$1', [u])).rows[0];
   return coById(r ? r.company_id : 1);   // not in the index (older logins) → company #1
 };
-const INIT_CHAIN = () => [init, initGST, initChat, initProjects, initWA, initBL, initWC, initRoles, initFV, initV29, initV30, initV32, initV32b];
+const INIT_CHAIN = () => [init, initGST, initChat, initProjects, initWA, initBL, initWC, initRoles, initFV, initV29, initV30, initV32, initV32b, initV33];
 const INIT_HASH = () => crypto.createHash('sha1').update([...INIT_CHAIN(), initTodos, initExtra, initV2].map(f => f.toString()).join('|')).digest('hex').slice(0, 16);   // includes the steps init() calls, so a change there updates every company too   // changes only when the table design changes
 const runInit = async co => { await inCo(co, async () => { for (const f of INIT_CHAIN()) await f(); }); if (co.id && co.id !== 1) { await P('UPDATE platform.companies SET schema_v=$2 WHERE id=$1', [co.id, INIT_HASH()]); CO_CACHE.delete(co.id); } };
 const MIGRATING = new Map();
