@@ -1161,7 +1161,8 @@ Nothing else changed — all features work as before.
 
 ## Version 33.2 — Re-allocate tickets in Pending, Billing and Payment
 - Tickets in **Work Pending**, **Billing**, **Awaiting Payment** (and On-Process) have a **Re-allocate** box: choose the new technician / helper, then tap **Update ticket**. The app asks you to confirm first.
-- Re-allocating moves the ticket back to **Assigned** for the new technician. It shows in their My Jobs to start, and the notification tells them it was re-allocated.
+- **🔁 Update ticket · move to Assigned** moves the ticket back to **Assigned**. This works for a new technician and also for the **same technician and helper** (e.g. a Billing job where the same person must go back). The same people get a "🔁 Job sent back to you" notification.
+- For a new technician, the ticket shows in their My Jobs to start. It shows in their My Jobs to start, and the notification tells them it was re-allocated.
 - The earlier person's work is kept on the ticket under **🔁 Earlier allocations**, one card per earlier person: status at the time, work started / done, payment type, cash collected, bank transfer, charges, handed-to-office amount, bill state / number, pending reason, note and that round's photos (including the bank screenshot and report book). Office staff and the new technician both see it.
 - Money is never lost: cash collected adds up across allocations, and a later bank transfer now **adds** to the earlier one instead of replacing it. Money still due from earlier rounds can be settled with **Payment received**. The office's quotation / bill is kept.
 - The main photo sections on the ticket show only the current technician's photos. A report-book photo, if required, must be from the current allocation.

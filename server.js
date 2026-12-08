@@ -1209,7 +1209,7 @@ app.patch('/api/services/:id', need('service_edit', 'service_assign'), wrap(asyn
   }
   // re-allocating a started / pending / billing / payment ticket → back to Assigned for the new person; the earlier work is saved on the ticket first
   const REALLOC_ST = ['On-Process', 'Work Pending', 'Billing', 'Awaiting Payment'];
-  if (canAssign && b.technician_id && cur.technician_id && String(b.technician_id) !== String(cur.technician_id) && REALLOC_ST.includes(cur.status) && (!b.status || b.status === cur.status)) {
+  if (canAssign && b.technician_id && cur.technician_id && (String(b.technician_id) !== String(cur.technician_id) || b.reassign === true) && REALLOC_ST.includes(cur.status) && (!b.status || b.status === cur.status)) {
     const rounds = Array.isArray(cur.past_rounds) ? cur.past_rounds : [], last = rounds[rounds.length - 1] || {};
     const pmax = (await q('SELECT COALESCE(MAX(id),0)::int m FROM service_photos WHERE service_id=$1', [cur.id])).rows[0].m;
     const cashT = +cur.amount_received || 0, bankT = +cur.bank_amount || 0;
@@ -1221,7 +1221,7 @@ app.patch('/api/services/:id', need('service_edit', 'service_assign'), wrap(asyn
       started: cur.work_started_on || null, done: cur.work_done_on || null, photo_from: +last.photo_max || 0, photo_max: pmax });
     p.push(JSON.stringify(rounds)); sets.push(`past_rounds=$${p.length}::jsonb`);
     sets.push(`work_status='Not Started', pending_reason=NULL, completion_note=NULL, work_started_on=NULL, on_process_at=NULL, work_done_on=NULL, billing_type=NULL, pay_mode=NULL`);
-    b.status = 'Work Not Started'; b._realloc = `re-allocated from “${cur.status}” — ${names[cur.technician_id] || 'previous person'}’s work, amounts and photos kept on the ticket`;
+    b.status = 'Work Not Started'; b._realloc = `re-allocated from “${cur.status}”${String(b.technician_id) === String(cur.technician_id) ? ' to the same person' : ''} — ${names[cur.technician_id] || 'previous person'}’s work, amounts and photos kept on the ticket`; b._same = String(b.technician_id) === String(cur.technician_id);
   }
   if (b.status === 'Resolved' && cur.status !== 'Resolved' && !can(req.user, 'payments')) delete b.status;
   if (['Awaiting Payment', 'Resolved'].includes(b.status) && !['Awaiting Payment', 'Resolved'].includes(cur.status)) sets.push('work_done_on=COALESCE(work_done_on,now())');
@@ -1238,6 +1238,11 @@ app.patch('/api/services/:id', need('service_edit', 'service_assign'), wrap(asyn
     changes.push(assignKeys.includes(f) ? `${f === 'technician_id' ? 'technician' : 'helper'}: ${names[cur[f]] || '-'} → ${names[b[f]] || '-'}` : `${f}: ${cur[f] ?? '-'} → ${b[f] || '-'}`);
   }
   if (sets.length) { p.push(id); await q(`UPDATE services SET ${sets.join(',')} WHERE id=$${p.length}`, p); await log(id, req.user.name, changes.join('; ') + (b._realloc ? ' · ' + b._realloc : '') + (b._busyNote ? ' (allocated anyway: ' + b._busyNote.join('; ') + ')' : '')); }
+  if (b._realloc && b._same) {   // same technician (and helper) sent back to the job
+    const c = (await q('SELECT name FROM customers WHERE id=$1', [cur.customer_id])).rows[0];
+    const back = [fTech, newHelp ? null : fHelp].filter(Boolean);
+    if (back.length) await notify(back, '🔁 Job sent back to you', `#${cur.ticket_no} · ${c ? c.name : ''} — was “${cur.status}”, now Assigned again. Open My Jobs to start.`, cur.id);
+  }
   if (newTech || newHelp || removed.length) {
     const c = (await q('SELECT name FROM customers WHERE id=$1', [cur.customer_id])).rows[0], br = (await q('SELECT name FROM brands WHERE id=$1', [cur.brand_id])).rows[0];
     const tn = names[fTech] || '—', hn = fHelp ? names[fHelp] : null, where = `#${cur.ticket_no} · ${c ? c.name : ''}${br ? ' · ' + br.name : ''}`;
