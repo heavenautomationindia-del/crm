@@ -1226,7 +1226,7 @@ app.patch('/api/services/:id', need('service_edit', 'service_assign'), wrap(asyn
   if (newTech || newHelp || removed.length) {
     const c = (await q('SELECT name FROM customers WHERE id=$1', [cur.customer_id])).rows[0], br = (await q('SELECT name FROM brands WHERE id=$1', [cur.brand_id])).rows[0];
     const tn = names[fTech] || '—', hn = fHelp ? names[fHelp] : null, where = `#${cur.ticket_no} · ${c ? c.name : ''}${br ? ' · ' + br.name : ''}`;
-    if (newTech) await notify([newTech], 'New job assigned', `${where}${hn ? ' — helper: ' + hn : ''} — open My Jobs to start`, cur.id);
+    if (newTech) await notify([newTech], 'New job assigned', `${where}${hn ? ' — helper: ' + hn : ''} — ${cur.status === 'Billing' ? 'the office is making the bill; it shows in My Jobs when the bill is ready, to collect payment' : cur.status === 'Awaiting Payment' ? 'open My Jobs to collect the payment' : 'open My Jobs to start'}`, cur.id);
     if (newHelp) await notify([newHelp], 'You are the helper on a job', `${where} — technician: ${tn}. Open My Jobs to see the work.`, cur.id);
     if (!newTech && newHelp && fTech) await notify([fTech], 'Helper added', `${hn} will help you on #${cur.ticket_no}`, cur.id);
     if (removed.length) await notify(removed, 'Service reallocated', `#${cur.ticket_no} · ${c ? c.name : ''} — this service was allocated to another person`, null);

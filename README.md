@@ -1158,3 +1158,8 @@ Nothing else changed — all features work as before.
 ## Version 33.1 — iPhone chat typing fix
 - Team chat (and WhatsApp chat) on iPhone: the chat screen no longer jumps up and down while typing. It now follows the visible screen area above the keyboard, both its top and its height, and the page behind it can't scroll.
 - The message box grows smoothly line by line instead of resizing on every key.
+
+## Version 33.2 — Re-allocate tickets in Billing
+- A ticket in **Billing** (office making the quotation / bill) now has the same **Re-allocate** box as Work Pending and Awaiting Payment tickets: change the technician or helper, then tap **Update ticket**.
+- The ticket stays in Billing. The new technician is told the office is making the bill, and the job shows in their **My Jobs** once the bill is made, so they can collect the payment. The previous person is told the ticket was allocated to someone else.
+- The box is titled "Re-allocate" on Work Pending, Billing and Awaiting Payment tickets that already have a technician. It stays "Assign" otherwise.
