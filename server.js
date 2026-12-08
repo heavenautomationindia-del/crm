@@ -949,7 +949,7 @@ const custScope = (u, p) => {
 };
 const shape = (s, u) => {
   if (!can(u, 'view_phone')) { delete s.phone; delete s.email; }
-  if (!can(u, 'view_charges')) { delete s.charges_applied; delete s.discount; delete s.given; }
+  if (!can(u, 'view_charges')) { delete s.charges_applied; delete s.discount; delete s.given; if (Array.isArray(s.past_rounds)) s.past_rounds = s.past_rounds.map(r => ({ ...r, charges: undefined, bill_total: undefined })); }
   if (!can(u, 'billing')) { delete s.bill_items; delete s.bill_note; delete s.bill_total; }
   return s;
 };
@@ -1207,7 +1207,22 @@ app.patch('/api/services/:id', need('service_edit', 'service_assign'), wrap(asyn
     if (!b.technician_id && cur.status === 'Work Not Started' && (!b.status || b.status === 'Work Not Started')) b.status = 'New Ticket';
     sets.push('assigned_on=now()');
   }
-  if (canAssign && b.technician_id && cur.technician_id && String(b.technician_id) !== String(cur.technician_id) && ['On-Process', 'Work Pending'].includes(cur.status) && !b.status) b.status = 'Work Not Started';   // new person starts fresh
+  // re-allocating a started / pending / billing / payment ticket → back to Assigned for the new person; the earlier work is saved on the ticket first
+  const REALLOC_ST = ['On-Process', 'Work Pending', 'Billing', 'Awaiting Payment'];
+  if (canAssign && b.technician_id && cur.technician_id && String(b.technician_id) !== String(cur.technician_id) && REALLOC_ST.includes(cur.status) && (!b.status || b.status === cur.status)) {
+    const rounds = Array.isArray(cur.past_rounds) ? cur.past_rounds : [], last = rounds[rounds.length - 1] || {};
+    const pmax = (await q('SELECT COALESCE(MAX(id),0)::int m FROM service_photos WHERE service_id=$1', [cur.id])).rows[0].m;
+    const cashT = +cur.amount_received || 0, bankT = +cur.bank_amount || 0;
+    rounds.push({ at: new Date().toISOString(), by: req.user.name, tech_id: cur.technician_id, tech: names[cur.technician_id] || null, helper: names[cur.helper_id] || null,
+      status: cur.status, billing_type: cur.billing_type || null, pay_mode: cur.pay_mode || null, charges: +cur.charges_applied || 0,
+      cash: Math.round((cashT - (+last.cash_total || 0)) * 100) / 100, cash_total: cashT, cash_settled: +cur.received_settled || 0,
+      bank: Math.round((bankT - (+last.bank_total || 0)) * 100) / 100, bank_total: bankT, bank_settled: +cur.bank_settled || 0,
+      bill_no: cur.bill_no || null, bill_state: cur.bill_state || null, bill_total: +cur.bill_total || 0, note: cur.completion_note || null, pending_reason: cur.pending_reason || null,
+      started: cur.work_started_on || null, done: cur.work_done_on || null, photo_from: +last.photo_max || 0, photo_max: pmax });
+    p.push(JSON.stringify(rounds)); sets.push(`past_rounds=$${p.length}::jsonb`);
+    sets.push(`work_status='Not Started', pending_reason=NULL, completion_note=NULL, work_started_on=NULL, on_process_at=NULL, work_done_on=NULL, billing_type=NULL, pay_mode=NULL`);
+    b.status = 'Work Not Started'; b._realloc = `re-allocated from “${cur.status}” — ${names[cur.technician_id] || 'previous person'}’s work, amounts and photos kept on the ticket`;
+  }
   if (b.status === 'Resolved' && cur.status !== 'Resolved' && !can(req.user, 'payments')) delete b.status;
   if (['Awaiting Payment', 'Resolved'].includes(b.status) && !['Awaiting Payment', 'Resolved'].includes(cur.status)) sets.push('work_done_on=COALESCE(work_done_on,now())');
   const fTech = canAssign && 'technician_id' in b ? (b.technician_id ? Number(b.technician_id) : null) : cur.technician_id;
@@ -1222,11 +1237,11 @@ app.patch('/api/services/:id', need('service_edit', 'service_assign'), wrap(asyn
     p.push(b[f] === '' ? null : b[f]); sets.push(`${f}=$${p.length}`);
     changes.push(assignKeys.includes(f) ? `${f === 'technician_id' ? 'technician' : 'helper'}: ${names[cur[f]] || '-'} → ${names[b[f]] || '-'}` : `${f}: ${cur[f] ?? '-'} → ${b[f] || '-'}`);
   }
-  if (sets.length) { p.push(id); await q(`UPDATE services SET ${sets.join(',')} WHERE id=$${p.length}`, p); await log(id, req.user.name, changes.join('; ') + (b._busyNote ? ' (allocated anyway: ' + b._busyNote.join('; ') + ')' : '')); }
+  if (sets.length) { p.push(id); await q(`UPDATE services SET ${sets.join(',')} WHERE id=$${p.length}`, p); await log(id, req.user.name, changes.join('; ') + (b._realloc ? ' · ' + b._realloc : '') + (b._busyNote ? ' (allocated anyway: ' + b._busyNote.join('; ') + ')' : '')); }
   if (newTech || newHelp || removed.length) {
     const c = (await q('SELECT name FROM customers WHERE id=$1', [cur.customer_id])).rows[0], br = (await q('SELECT name FROM brands WHERE id=$1', [cur.brand_id])).rows[0];
     const tn = names[fTech] || '—', hn = fHelp ? names[fHelp] : null, where = `#${cur.ticket_no} · ${c ? c.name : ''}${br ? ' · ' + br.name : ''}`;
-    if (newTech) await notify([newTech], 'New job assigned', `${where}${hn ? ' — helper: ' + hn : ''} — ${cur.status === 'Billing' ? 'the office is making the bill; it shows in My Jobs when the bill is ready, to collect payment' : cur.status === 'Awaiting Payment' ? 'open My Jobs to collect the payment' : 'open My Jobs to start'}`, cur.id);
+    if (newTech) await notify([newTech], 'New job assigned', `${where}${hn ? ' — helper: ' + hn : ''} — ${b._realloc ? `re-allocated to you (was “${cur.status}” with ${names[cur.technician_id] || 'someone else'}) — open My Jobs to see the earlier work and start` : 'open My Jobs to start'}`, cur.id);
     if (newHelp) await notify([newHelp], 'You are the helper on a job', `${where} — technician: ${tn}. Open My Jobs to see the work.`, cur.id);
     if (!newTech && newHelp && fTech) await notify([fTech], 'Helper added', `${hn} will help you on #${cur.ticket_no}`, cur.id);
     if (removed.length) await notify(removed, 'Service reallocated', `#${cur.ticket_no} · ${c ? c.name : ''} — this service was allocated to another person`, null);
@@ -1273,7 +1288,7 @@ app.post('/api/services/:id/pending', techOnly, wrap(async (req, res) => {
 app.post('/api/services/:id/done', techOnly, wrap(async (req, res) => {
   const s = await mine(req, res); if (!s) return;
   if (s.status !== 'On-Process') return res.status(400).json({ error: 'Job is not in progress' });
-  if (REPORT_PHOTO_REQUIRED && !(await q(`SELECT 1 FROM service_photos WHERE service_id=$1 AND stage='Report' LIMIT 1`, [s.id])).rows.length)
+  if (REPORT_PHOTO_REQUIRED && !(await q(`SELECT 1 FROM service_photos WHERE service_id=$1 AND stage='Report' AND id>$2 LIMIT 1`, [s.id, +((s.past_rounds || []).slice(-1)[0] || {}).photo_max || 0])).rows.length)
     return res.status(400).json({ error: 'Add a photo of the report book before finishing' });
   // Free or Paid? Paid → Cash (amount) or Bank (amount + transfer screenshot)
   const b = req.body, billing = b.billing;
@@ -1322,7 +1337,7 @@ app.post('/api/services/:id/done', techOnly, wrap(async (req, res) => {
     if (amt <= 0) return res.status(400).json({ error: mode === 'Cash' ? 'Enter the cash amount received' : 'Enter the amount transferred' });
   }
   const cash = mode === 'Cash' ? amt : 0, bank = mode === 'Bank' ? amt : 0;
-  await q(`UPDATE services SET status='Awaiting Payment', work_status='Done', work_done_on=now(), completion_note=$2, pending_reason=NULL, amount_received=amount_received+$3, billing_type=$4, pay_mode=$5, bank_amount=$6 WHERE id=$1`,
+  await q(`UPDATE services SET status='Awaiting Payment', work_status='Done', work_done_on=now(), completion_note=$2, pending_reason=NULL, amount_received=amount_received+$3, billing_type=$4, pay_mode=$5, bank_amount=COALESCE(bank_amount,0)+$6 WHERE id=$1`,
     [s.id, b.note || null, cash, billing, mode, bank]);
   const shot = mode === 'Bank' && (await q(`SELECT 1 FROM service_photos WHERE service_id=$1 AND stage='Payment' LIMIT 1`, [s.id])).rows.length > 0;
   const what = billing === 'Free' ? 'Free service' : mode === 'Cash' ? `Paid · Cash ₹${amt}` : `Paid · Bank ₹${amt}${shot ? ' (screenshot attached)' : ' (no screenshot)'}`;
@@ -7744,6 +7759,8 @@ const smtpTry = async (c, email, pass) => {
   return { err: last, net: true };
 };
 async function initV32b() { await q(`ALTER TABLE user_mail ADD COLUMN IF NOT EXISTS smtp_ok BOOLEAN DEFAULT true`); }
+// re-allocated tickets keep each earlier person's work (status, amounts, note, photos) — shown on the ticket
+async function initV34() { await q(`ALTER TABLE services ADD COLUMN IF NOT EXISTS past_rounds JSONB DEFAULT '[]'::jsonb`); }
 // missed calls in the call log: kept whatever their length, until someone calls back
 async function initV33() { await q(`ALTER TABLE calls ADD COLUMN IF NOT EXISTS called_back_at TIMESTAMPTZ; ALTER TABLE calls ADD COLUMN IF NOT EXISTS called_back_by TEXT;
   CREATE INDEX IF NOT EXISTS idx_calls_missed ON calls(user_id, phone) WHERE direction='missed'`); }
@@ -7775,7 +7792,7 @@ const coOfLogin = async username => {
   const r = (await P('SELECT company_id FROM platform.logins WHERE username=$1', [u])).rows[0];
   return coById(r ? r.company_id : 1);   // not in the index (older logins) → company #1
 };
-const INIT_CHAIN = () => [init, initGST, initChat, initProjects, initWA, initBL, initWC, initRoles, initFV, initV29, initV30, initV32, initV32b, initV33];
+const INIT_CHAIN = () => [init, initGST, initChat, initProjects, initWA, initBL, initWC, initRoles, initFV, initV29, initV30, initV32, initV32b, initV33, initV34];
 const INIT_HASH = () => crypto.createHash('sha1').update([...INIT_CHAIN(), initTodos, initExtra, initV2].map(f => f.toString()).join('|')).digest('hex').slice(0, 16);   // includes the steps init() calls, so a change there updates every company too   // changes only when the table design changes
 const runInit = async co => { await inCo(co, async () => { for (const f of INIT_CHAIN()) await f(); }); if (co.id && co.id !== 1) { await P('UPDATE platform.companies SET schema_v=$2 WHERE id=$1', [co.id, INIT_HASH()]); CO_CACHE.delete(co.id); } };
 const MIGRATING = new Map();

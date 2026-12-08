@@ -1159,7 +1159,9 @@ Nothing else changed — all features work as before.
 - Team chat (and WhatsApp chat) on iPhone: the chat screen no longer jumps up and down while typing. It now follows the visible screen area above the keyboard, both its top and its height, and the page behind it can't scroll.
 - The message box grows smoothly line by line instead of resizing on every key.
 
-## Version 33.2 — Re-allocate tickets in Billing
-- A ticket in **Billing** (office making the quotation / bill) now has the same **Re-allocate** box as Work Pending and Awaiting Payment tickets: change the technician or helper, then tap **Update ticket**.
-- The ticket stays in Billing. The new technician is told the office is making the bill, and the job shows in their **My Jobs** once the bill is made, so they can collect the payment. The previous person is told the ticket was allocated to someone else.
-- The box is titled "Re-allocate" on Work Pending, Billing and Awaiting Payment tickets that already have a technician. It stays "Assign" otherwise.
+## Version 33.2 — Re-allocate tickets in Pending, Billing and Payment
+- Tickets in **Work Pending**, **Billing**, **Awaiting Payment** (and On-Process) have a **Re-allocate** box: choose the new technician / helper, then tap **Update ticket**. The app asks you to confirm first.
+- Re-allocating moves the ticket back to **Assigned** for the new technician. It shows in their My Jobs to start, and the notification tells them it was re-allocated.
+- The earlier person's work is kept on the ticket under **🔁 Earlier allocations**, one card per earlier person: status at the time, work started / done, payment type, cash collected, bank transfer, charges, handed-to-office amount, bill state / number, pending reason, note and that round's photos (including the bank screenshot and report book). Office staff and the new technician both see it.
+- Money is never lost: cash collected adds up across allocations, and a later bank transfer now **adds** to the earlier one instead of replacing it. Money still due from earlier rounds can be settled with **Payment received**. The office's quotation / bill is kept.
+- The main photo sections on the ticket show only the current technician's photos. A report-book photo, if required, must be from the current allocation.
