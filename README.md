@@ -1180,3 +1180,15 @@ Nothing else changed — all features work as before.
   - if nobody has it, the Super Admin's username is changed to it.
   - The Render log shows the exact username: `Super Admin login set from Render → username: …`.
   - Before, if another user already had "admin", only the password changed and the Super Admin kept their old username, while the log still said "admin".
+
+## Version 35 — Issues → ⏰ Not done
+- **Issues** is now in everyone's menu. Its first tab, **⏰ Not done**, lists everything that should be finished but isn't:
+  - 🔴 lead follow-ups late, 🟡 follow-ups due today,
+  - 📝 **scheduled to-dos** (voice messages and tasks) past their time and not ticked — including ones the Super Admin gave to someone ("given by …"),
+  - 📁 **assigned project tasks** past their due date,
+  - 📍 **planned site visits** whose day has passed without a check-in,
+  - 💤 open leads with no follow-up date that nobody updated for 3 / 7 / 15 / 30+ days.
+- **Super Admin** sees the whole team: a **By employee** table (follow-ups late, due today, leads not updated, to-dos late, project tasks late, visits missed, most days late) and **Details ›** for one person.
+- **Everyone else** sees only their own work. Each item shows how many days late it is; tap it to open, or tick **✓ Done**.
+- The yellow **⏰ Not done** banner on To-do and Leads counts all of these and opens this tab.
+- The old material issues are still there in the **🚨 Material** tab (for the Super Admin, engineers and service staff).

@@ -431,6 +431,30 @@ app.get('/api/lead-followups', need('leads'), wrap(async (req, res) => {
     o.max_late = Math.max(o.max_late, r.days_late || 0); o.max_idle = Math.max(o.max_idle, r.idle_days || 0); }
   res.set('Cache-Control', 'no-store').json({ today, idle, all, late, due, stale, people: Object.values(ppl).sort((a, b) => b.late - a.late || b.max_late - a.max_late || b.stale - a.stale) });
 }));
+// ⏰ scheduled / assigned work not finished: to-dos (voice + task) past their time, project tasks past their due date,
+// planned site visits whose day has passed. Super Admin sees everyone (grouped by person); others see only their own.
+app.get('/api/work-due', wrap(async (req, res) => {
+  const today = await todayIST(), all = req.user.role === SUPER;
+  const one = all ? (+req.query.user || 0) : req.user.id;   // 0 = everyone (Super Admin)
+  const run = async (sql, col) => (await q(sql.replace('$WHO', one ? `${col}=$2` : 'true'), one ? [today, one] : [today])).rows;
+  const tasks = await run(`SELECT t.id, t.kind, COALESCE(t.title, CASE WHEN t.kind='voice' THEN 'Voice message' ELSE 'Task' END) title, t.note, t.due_at,
+      COALESCE(t.for_user,t.created_by) who_id, wu.name who, cu.name by, (t.created_by IS DISTINCT FROM COALESCE(t.for_user,t.created_by)) assigned,
+      ($1::date - (t.due_at AT TIME ZONE '${TZ}')::date) days_late
+    FROM todos t LEFT JOIN users wu ON wu.id=COALESCE(t.for_user,t.created_by) LEFT JOIN users cu ON cu.id=t.created_by
+    WHERE NOT t.done AND t.due_at < now() AND $WHO ORDER BY t.due_at LIMIT 500`, 'COALESCE(t.for_user,t.created_by)');
+  const ptasks = await run(`SELECT pt.id, pt.title, pt.project_id, pr.name project, to_char(pt.due_date,'YYYY-MM-DD') due_date, pt.assigned_to who_id, wu.name who, cu.name by,
+      ($1::date - pt.due_date) days_late
+    FROM project_tasks pt JOIN projects pr ON pr.id=pt.project_id LEFT JOIN users wu ON wu.id=pt.assigned_to LEFT JOIN users cu ON cu.id=pt.created_by
+    WHERE NOT pt.done AND pt.due_date < $1::date AND pt.assigned_to IS NOT NULL AND $WHO ORDER BY pt.due_date LIMIT 500`, 'pt.assigned_to');
+  const visits = await run(`SELECT fp.id, to_char(fp.plan_date,'YYYY-MM-DD') plan_date, fp.note, fp.lead_id, fp.customer_id, fp.user_id who_id, wu.name who, fp.by_name by,
+      COALESCE(l.name, c.name) place, ($1::date - fp.plan_date) days_late
+    FROM fv_plans fp LEFT JOIN users wu ON wu.id=fp.user_id LEFT JOIN leads l ON l.id=fp.lead_id LEFT JOIN customers c ON c.id=fp.customer_id
+    WHERE fp.status='planned' AND fp.plan_date < $1::date AND $WHO ORDER BY fp.plan_date LIMIT 500`, 'fp.user_id');
+  const ppl = {};
+  const add = (r, k) => { const o = ppl[r.who_id || 0] || (ppl[r.who_id || 0] = { id: r.who_id, name: r.who || 'Not assigned', tasks: 0, ptasks: 0, visits: 0, max_late: 0 }); o[k]++; o.max_late = Math.max(o.max_late, r.days_late || 0); };
+  tasks.forEach(r => add(r, 'tasks')); ptasks.forEach(r => add(r, 'ptasks')); visits.forEach(r => add(r, 'visits'));
+  res.set('Cache-Control', 'no-store').json({ today, all, tasks, ptasks, visits, people: Object.values(ppl).sort((a, b) => (b.tasks + b.ptasks + b.visits) - (a.tasks + a.ptasks + a.visits) || b.max_late - a.max_late) });
+}));
 app.get('/api/leads', need('leads'), wrap(async (req, res) => {
   if (can(req.user, 'whatsapp')) await waInboxInit().catch(() => {});   // chat-linked leads rule needs the inbox columns
   const p = [], sc = leadScope(req.user, p);
