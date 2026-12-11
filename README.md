@@ -1196,3 +1196,10 @@ Nothing else changed — all features work as before.
 ## Version 35.1 — Employee filter on Issues → Not done
 - The Super Admin now has an **Employee** dropdown at the top of **Issues → ⏰ Not done**. Pick a name to see only that person's late follow-ups, to-dos, project tasks and missed visits; **✕ Clear** (or "All employees") shows the whole team again.
 - Staff don't see the dropdown — they only ever see their own work.
+
+## Version 36 — Clear call logs (Super Admin only)
+- On **Call leads**, the Super Admin gets a **🗑 Clear** button. Choose which list (this tab, any tab, or all tabs), which employee (or all staff) and how old (any date, 7 / 30 / 90 days, 6 months, 1 year). It shows how many calls will go, then asks once more before clearing.
+- The Super Admin can also delete a single call with the 🗑 at the end of its row.
+- It follows the branch chosen at the top. Leads already made from those calls stay.
+- Cleared calls are remembered, so the phone app's next sync does not bring them back.
+- Nobody else can delete calls — staff still use **Ignore** (the Super Admin approves).

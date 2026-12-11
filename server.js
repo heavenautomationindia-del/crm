@@ -7358,6 +7358,7 @@ async function initV29() {
     started_at TIMESTAMPTZ NOT NULL, status TEXT DEFAULT 'pending', lead_id INT, decided_by TEXT, decided_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now(), UNIQUE(user_id, phone, started_at));
   ALTER TABLE calls ADD COLUMN IF NOT EXISTS ignore_reason TEXT; ALTER TABLE calls ADD COLUMN IF NOT EXISTS ignore_by TEXT; ALTER TABLE calls ADD COLUMN IF NOT EXISTS ignore_note TEXT;
   CREATE INDEX IF NOT EXISTS idx_calls_st ON calls(status, started_at DESC);
+  CREATE TABLE IF NOT EXISTS calls_gone (user_id INT NOT NULL, phone TEXT NOT NULL, started_at TIMESTAMPTZ NOT NULL, gone_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(user_id, phone, started_at));
   CREATE TABLE IF NOT EXISTS user_mail (user_id INT PRIMARY KEY, email TEXT NOT NULL, from_name TEXT, signature TEXT, smtp_host TEXT, smtp_port INT, imap_host TEXT, imap_port INT, pass_enc TEXT NOT NULL, sent_folder TEXT, ok_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now());
   CREATE TABLE IF NOT EXISTS mail_log (id SERIAL PRIMARY KEY, user_id INT, user_name TEXT, from_email TEXT, to_email TEXT, cc TEXT, subject TEXT, body TEXT, lead_id INT, customer_id INT, doc_id INT, service_id INT, created_at TIMESTAMPTZ DEFAULT now());
   CREATE INDEX IF NOT EXISTS idx_mail_lead ON mail_log(lead_id); CREATE INDEX IF NOT EXISTS idx_mail_cust ON mail_log(customer_id);`);
@@ -7499,6 +7500,7 @@ app.post('/api/calls/device/sync', wrap(async (req, res) => {    // calls from t
     if (dg.length < 7 || isNaN(at)) { skipped++; bad++; continue; }
     if (miss ? !cfg.missed : (dir === 'incoming' && !cfg.incoming) || (dir === 'outgoing' && !cfg.outgoing)) { skipped++; off++; continue; }
     if (!miss && dur < cfg.min_sec) { skipped++; short++; continue; }
+    if ((await q('SELECT 1 FROM calls_gone WHERE user_id=$1 AND phone=$2 AND started_at=$3', [u.id, ph, at])).rows.length) { skipped++; dup++; continue; }   // cleared by the Super Admin — don't bring it back
     const lead = (await q(`SELECT id FROM leads WHERE right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=$1 ${u.brand_id ? 'AND brand_id=$2' : ''} ORDER BY id DESC LIMIT 1`, u.brand_id ? [dg.slice(-10), u.brand_id] : [dg.slice(-10)])).rows[0];
     const r = await q(`INSERT INTO calls(user_id,user_name,brand_id,device_id,phone,contact,direction,duration,sim_label,started_at,status,lead_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (user_id,phone,started_at) DO NOTHING RETURNING id`,
       [u.id, u.name, u.brand_id || null, u.device_id, ph, String(c.name || '').slice(0, 120) || null, dir, miss ? 0 : dur, String(b.sim_label || c.sim || '').slice(0, 60) || null, at, miss ? 'missed' : lead ? 'existing' : 'pending', lead ? lead.id : null]);
@@ -7593,15 +7595,27 @@ app.post('/api/calls/settings', wrap(async (req, res) => {
   const b = req.body || {}, v = { min_sec: Math.max(10, Math.min(3600, Math.round((+b.min_min || 5) * 60))), incoming: b.incoming !== false, outgoing: b.outgoing !== false, missed: b.missed !== false };
   await q(`INSERT INTO settings(k,v) VALUES('call_cfg',$1) ON CONFLICT (k) DO UPDATE SET v=excluded.v`, [JSON.stringify(v)]); res.json({ ok: true, cfg: v });
 }));
-app.delete('/api/calls/:id', need('calls'), (req, res, next) => res.status(403).json({ error: 'Calls can’t be deleted — use Ignore (the Super Admin approves)' }), delNeed, wrap(async (req, res) => {
+// Clear call logs — only the Super Admin. Cleared calls are remembered so the phone's next sync doesn't bring them back; leads made from them stay.
+const callGone = async (where, p) => {
+  const r = await q(`WITH d AS (DELETE FROM calls c WHERE ${where} RETURNING user_id, phone, started_at) INSERT INTO calls_gone(user_id, phone, started_at) SELECT user_id, phone, started_at FROM d ON CONFLICT DO NOTHING`, p);
+  q(`DELETE FROM calls_gone WHERE started_at < now() - interval '400 days'`).catch(() => {});
+  return r.rowCount;
+};
+app.delete('/api/calls/:id', need('calls'), delNeed, wrap(async (req, res) => {
   const c = await callGet(req, res); if (!c) return;
-  await q('DELETE FROM calls WHERE id=$1', [c.id]); res.json({ ok: true });
+  res.json({ ok: true, n: await callGone('c.id=$1', [c.id]) });
 }));
-app.post('/api/calls/delete', need('calls'), (req, res, next) => res.status(403).json({ error: 'Calls can’t be deleted — use Ignore (the Super Admin approves)' }), delNeed, wrap(async (req, res) => {    // many at once (e.g. all ignored)
-  const p = [], sc = callSee(req.user, p), b = req.body || {};
-  if (Array.isArray(b.ids)) { p.push(b.ids.map(Number).filter(Boolean).slice(0, 1000)); const r = await q(`DELETE FROM calls c WHERE c.id=ANY($${p.length}::int[]) AND ${sc}`, p); return res.json({ ok: true, n: r.rowCount }); }
-  if (['ignored', 'accepted', 'existing', 'missed'].includes(b.status)) { p.push(b.status); const r = await q(`DELETE FROM calls c WHERE c.status=$${p.length} AND ${sc}`, p); return res.json({ ok: true, n: r.rowCount }); }
-  res.status(400).json({ error: 'Choose what to delete' });
+app.post('/api/calls/delete', need('calls'), delNeed, wrap(async (req, res) => {    // many at once: a tab / all, one person, older than N days, this branch
+  const p = [], b = req.body || {}; let sc = 'true';
+  if (Array.isArray(b.ids)) { p.push(b.ids.map(Number).filter(Boolean).slice(0, 1000)); return res.json({ ok: true, n: await callGone(`c.id=ANY($1::int[])`, p) }); }
+  const ST = ['pending', 'missed', 'accepted', 'existing', 'ignore_req', 'ignored'];
+  if (b.status !== 'all' && !ST.includes(b.status)) return res.status(400).json({ error: 'Choose what to clear' });
+  if (b.status !== 'all') { p.push(b.status); sc += ` AND c.status=$${p.length}`; }
+  if (+b.user) { p.push(+b.user); sc += ` AND c.user_id=$${p.length}`; }
+  if (+b.days > 0) { p.push(Math.min(3650, Math.round(+b.days))); sc += ` AND c.started_at < now() - ($${p.length} || ' days')::interval`; }
+  const br = brQ(req) || +req.headers['x-branch'] || 0; if (br) sc += ` AND c.brand_id=${br}`;   // follows the branch chosen at the top
+  if (b.count) return res.json({ ok: true, n: (await q(`SELECT COUNT(*)::int n FROM calls c WHERE ${sc}`, p)).rows[0].n });
+  res.json({ ok: true, n: await callGone(sc, p) });
 }));
 app.delete('/api/wc/:id(\\d+)', delNeed, wrap(async (req, res) => {
   const c = await wcLoad(req, res); if (!c) return;
