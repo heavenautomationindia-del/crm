@@ -12,6 +12,8 @@ services:
         generateValue: true
       - key: ADMIN_PASSWORD
         sync: false   # Render asks for it when you create the Blueprint — type a strong password
+      - key: ADMIN_USERNAME
+        value: admin   # the Super Admin login name that goes with ADMIN_PASSWORD
       - key: NODE_VERSION
         value: 20
       - key: SAAS

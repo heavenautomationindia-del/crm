@@ -1166,3 +1166,17 @@ Nothing else changed — all features work as before.
 - The earlier person's work is kept on the ticket under **🔁 Earlier allocations**, one card per earlier person: status at the time, work started / done, payment type, cash collected, bank transfer, charges, handed-to-office amount, bill state / number, pending reason, note and that round's photos (including the bank screenshot and report book). Office staff and the new technician both see it.
 - Money is never lost: cash collected adds up across allocations, and a later bank transfer now **adds** to the earlier one instead of replacing it. Money still due from earlier rounds can be settled with **Payment received**. The office's quotation / bill is kept.
 - The main photo sections on the ticket show only the current technician's photos. A report-book photo, if required, must be from the current allocation.
+
+## Version 34 — Follow-ups not done, Super Admin login from Render
+- **⏰ Follow-ups not done** (top of **To-do** and **Leads**). The Super Admin, and anyone with "all leads", sees every employee:
+  - how many follow-ups are **late** and the most days late,
+  - how many are **due today**,
+  - open leads with **no follow-up date that nobody updated** for 3 / 7 / 15 / 30+ days, and the longest time without an update.
+  - **Details ›** shows one employee's list. Each lead shows its follow-up date, days late, and "last update N days ago by …"; tap it to open the lead, 📞 to call.
+- **Every user** sees the same banner and list for **their own** leads only ("Your follow-ups not done").
+- A follow-up counts as done when the lead gets a new follow-up date, a note, or moves to another stage. Won / lost leads are left out.
+- **Login from Render:** Render → Environment → `ADMIN_USERNAME` (default `admin`) + `ADMIN_PASSWORD`. After a restart with a new password (or a new username), you log in with exactly those two:
+  - whoever already has that username becomes Super Admin with that password;
+  - if nobody has it, the Super Admin's username is changed to it.
+  - The Render log shows the exact username: `Super Admin login set from Render → username: …`.
+  - Before, if another user already had "admin", only the password changed and the Super Admin kept their old username, while the log still said "admin".

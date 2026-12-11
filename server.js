@@ -409,6 +409,28 @@ const locFields = (b, u) => {
 };
 const userName = async id => id ? ((await q('SELECT name FROM users WHERE id=$1', [id])).rows[0] || {}).name || '—' : 'Unassigned';
 
+// ⏰ follow-ups not done: open leads whose follow-up date has come (today) or passed (late), and open leads nobody updated for `idle` days.
+// Super Admin / "all leads" see everyone, grouped by person; others see only their own.
+const FU_OPEN = `l.stage IN ('New Enquiry','Contacted','Site Visit','Quotation','Negotiation')`;
+app.get('/api/lead-followups', need('leads'), wrap(async (req, res) => {
+  const today = await todayIST(), idle = Math.max(1, Math.min(90, +req.query.idle || 7)), p = [today, idle];
+  let w = `${FU_OPEN} AND ` + leadScope(req.user, p); if (brQ(req)) w += ` AND l.brand_id=${brQ(req)}`;
+  const all = req.user.role === SUPER || (req.user.permissions || []).includes('leads_all');
+  if (all && +req.query.user) { p.push(+req.query.user); w += ` AND COALESCE(l.follow_to,l.assigned_to)=$${p.length}`; }
+  const rows = (await q(`SELECT l.id, l.name, l.company, l.phone, l.stage, l.priority, to_char(l.follow_up,'YYYY-MM-DD') follow_up, l.follow_time,
+      COALESCE(l.follow_to,l.assigned_to) who_id, wu.name who,
+      ($1::date - l.follow_up) days_late, x.last_at, ($1::date - (x.last_at AT TIME ZONE '${TZ}')::date) idle_days, x.last_by
+    FROM leads l LEFT JOIN users wu ON wu.id=COALESCE(l.follow_to,l.assigned_to)
+    CROSS JOIN LATERAL (SELECT a.created_at last_at, a.by_name last_by FROM (SELECT created_at, by_name FROM lead_activity WHERE lead_id=l.id UNION ALL SELECT COALESCE(l.updated_at,l.created_at), NULL) a ORDER BY a.created_at DESC NULLS LAST LIMIT 1) x
+    WHERE ${w} AND ((l.follow_up IS NOT NULL AND l.follow_up <= $1::date) OR (l.follow_up IS NULL AND x.last_at < ($1::date - $2::int)::timestamp))
+    ORDER BY l.follow_up NULLS LAST, l.id DESC LIMIT 1000`, p)).rows;
+  const late = rows.filter(r => r.follow_up && r.days_late > 0), due = rows.filter(r => r.follow_up && r.days_late === 0), stale = rows.filter(r => !r.follow_up);
+  const ppl = {};
+  for (const r of rows) { const k = r.who_id || 0, o = ppl[k] || (ppl[k] = { id: r.who_id, name: r.who || 'Not assigned', late: 0, due: 0, stale: 0, max_late: 0, max_idle: 0 });
+    if (!r.follow_up) o.stale++; else if (r.days_late > 0) o.late++; else o.due++;
+    o.max_late = Math.max(o.max_late, r.days_late || 0); o.max_idle = Math.max(o.max_idle, r.idle_days || 0); }
+  res.set('Cache-Control', 'no-store').json({ today, idle, all, late, due, stale, people: Object.values(ppl).sort((a, b) => b.late - a.late || b.max_late - a.max_late || b.stale - a.stale) });
+}));
 app.get('/api/leads', need('leads'), wrap(async (req, res) => {
   if (can(req.user, 'whatsapp')) await waInboxInit().catch(() => {});   // chat-linked leads rule needs the inbox columns
   const p = [], sc = leadScope(req.user, p);
@@ -720,18 +742,22 @@ async function init() {
   }
   // Password recovery: when ADMIN_PASSWORD in Render is set to a NEW value, apply it once to the Super Admin
   // (username "admin"). A password changed later in Profile stays until ADMIN_PASSWORD is changed again.
+  // The login is ADMIN_USERNAME (Render, optional, default "admin") + ADMIN_PASSWORD. Whoever has that username
+  // becomes Super Admin with that password; if nobody has it, the first Super Admin gets that username.
   const envPw = process.env.ADMIN_PASSWORD;
   if (envPw) {
-    const fp = crypto.createHash('sha256').update('gz-admin-pw:' + envPw).digest('hex');
+    const want = String(process.env.ADMIN_USERNAME || 'admin').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '') || 'admin';
+    const fp = crypto.createHash('sha256').update('gz-admin-pw:' + want + ':' + envPw).digest('hex');
     const done = (await q(`SELECT v FROM settings WHERE k='admin_pw_applied'`)).rows[0];
     if (!done || done.v !== fp) {
-      let sa = (await q(`SELECT id FROM users WHERE role=$1 ORDER BY (lower(username)='admin') DESC, id LIMIT 1`, [SUPER])).rows[0];
-      if (!sa) sa = (await q(`SELECT id FROM users WHERE lower(username)='admin' LIMIT 1`)).rows[0];
-      if (sa) {
-        const clash = (await q(`SELECT 1 FROM users WHERE lower(username)='admin' AND id<>$1`, [sa.id])).rows.length;
-        await q(`UPDATE users SET password_hash=$1, role=$2, permissions=$3, active=true${clash ? '' : `, username='admin'`} WHERE id=$4`, [hash(envPw), SUPER, ALL_KEYS, sa.id]);
-        console.log('Super Admin password reset from ADMIN_PASSWORD → username: admin');
+      let sa = (await q(`SELECT id, username FROM users WHERE lower(username)=$1 LIMIT 1`, [want])).rows[0];
+      if (sa) await q(`UPDATE users SET password_hash=$1, role=$2, permissions=$3, active=true WHERE id=$4`, [hash(envPw), SUPER, ALL_KEYS, sa.id]);
+      else {
+        sa = (await q(`SELECT id, username FROM users WHERE role=$1 ORDER BY id LIMIT 1`, [SUPER])).rows[0];
+        if (sa) await q(`UPDATE users SET password_hash=$1, permissions=$2, active=true, username=$3 WHERE id=$4`, [hash(envPw), ALL_KEYS, want, sa.id]);
+        else await q('INSERT INTO users(name,role,username,password_hash,permissions) VALUES($1,$2,$3,$4,$5)', ['Super Admin', SUPER, want, hash(envPw), ALL_KEYS]);
       }
+      console.log(`Super Admin login set from Render → username: ${want} · password: the ADMIN_PASSWORD value`);
       await q(`INSERT INTO settings(k,v) VALUES('admin_pw_applied',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [fp]);
     }
   }
