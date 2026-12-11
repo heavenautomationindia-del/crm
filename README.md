@@ -1192,3 +1192,7 @@ Nothing else changed — all features work as before.
 - **Everyone else** sees only their own work. Each item shows how many days late it is; tap it to open, or tick **✓ Done**.
 - The yellow **⏰ Not done** banner on To-do and Leads counts all of these and opens this tab.
 - The old material issues are still there in the **🚨 Material** tab (for the Super Admin, engineers and service staff).
+
+## Version 35.1 — Employee filter on Issues → Not done
+- The Super Admin now has an **Employee** dropdown at the top of **Issues → ⏰ Not done**. Pick a name to see only that person's late follow-ups, to-dos, project tasks and missed visits; **✕ Clear** (or "All employees") shows the whole team again.
+- Staff don't see the dropdown — they only ever see their own work.
